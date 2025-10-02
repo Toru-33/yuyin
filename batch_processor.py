@@ -20,7 +20,6 @@ from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 
 # 导入处理模块
-import addNewSound
 import addSrt
 import video_to_txt
 import voice_get_text
@@ -33,98 +32,7 @@ import generateWav
 import config_manager
 CONFIG_MANAGER_AVAILABLE = True
 
-
-# --- 增强滑块组件 (从enhanced_UI.py复制) ---
-class EnhancedSlider(QWidget):
-    """增强的滑块组件，支持箭头调节和双击输入"""
-    valueChanged = pyqtSignal(int)
-    
-    def __init__(self, minimum=0, maximum=100, value=50, step=5, suffix="%", parent=None):
-        super().__init__(parent)
-        self.minimum = minimum
-        self.maximum = maximum
-        self.step = step
-        self.suffix = suffix
-        self.current_value = value
-        
-        self.setupUI()
-        
-    def setupUI(self):
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        
-        # 减少按钮
-        self.decrease_btn = QPushButton()
-        self.decrease_btn.setIcon(self.style().standardIcon(QStyle.SP_ArrowLeft))
-        self.decrease_btn.setFixedSize(24, 24)
-        self.decrease_btn.setToolTip(f"减少 {self.step}{self.suffix}")
-        self.decrease_btn.clicked.connect(self.decreaseValue)
-        
-        # 滑块
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(self.minimum, self.maximum)
-        self.slider.setValue(self.current_value)
-        self.slider.valueChanged.connect(self.onSliderChanged)
-        
-        # 增加按钮
-        self.increase_btn = QPushButton()
-        self.increase_btn.setIcon(self.style().standardIcon(QStyle.SP_ArrowRight))
-        self.increase_btn.setFixedSize(24, 24)
-        self.increase_btn.setToolTip(f"增加 {self.step}{self.suffix}")
-        self.increase_btn.clicked.connect(self.increaseValue)
-        
-        # 数值标签（支持双击输入）
-        self.value_label = QLabel(f"{self.current_value}{self.suffix}")
-        self.value_label.setFixedWidth(50)
-        self.value_label.setAlignment(Qt.AlignCenter)
-        self.value_label.setStyleSheet("font-weight: bold; color: #0078D7; font-size: 12px;")
-        self.value_label.setToolTip("双击输入自定义数值")
-        
-        # 安装事件过滤器以支持双击
-        self.value_label.installEventFilter(self)
-        
-        layout.addWidget(self.decrease_btn)
-        layout.addWidget(self.slider, 1)
-        layout.addWidget(self.increase_btn)
-        layout.addWidget(self.value_label)
-        
-    def eventFilter(self, obj, event):
-        if obj == self.value_label and event.type() == QEvent.MouseButtonDblClick:
-            self.openInputDialog()
-            return True
-        return super().eventFilter(obj, event)
-    
-    def openInputDialog(self):
-        """打开输入对话框"""
-        value, ok = QInputDialog.getInt(
-            self, "输入数值", 
-            f"请输入数值 ({self.minimum}-{self.maximum}):", 
-            self.current_value, self.minimum, self.maximum
-        )
-        if ok:
-            self.setValue(value)
-    
-    def decreaseValue(self):
-        new_value = max(self.minimum, self.current_value - self.step)
-        self.setValue(new_value)
-    
-    def increaseValue(self):
-        new_value = min(self.maximum, self.current_value + self.step)
-        self.setValue(new_value)
-    
-    def onSliderChanged(self, value):
-        self.setValue(value)
-    
-    def setValue(self, value):
-        value = max(self.minimum, min(self.maximum, value))
-        self.current_value = value
-        self.slider.setValue(value)
-        self.value_label.setText(f"{value}{self.suffix}")
-        self.valueChanged.emit(value)
-    
-    def value(self):
-        return self.current_value
+from utils.enhanced_slider import EnhancedSlider
 
 class BatchProcessThread(QThread):
     """批量处理线程"""
