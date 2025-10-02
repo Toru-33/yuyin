@@ -12,7 +12,6 @@ import os
 import traceback
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtWidgets import QFileDialog, QMessageBox
-import addNewSound
 import addSrt
 import video_to_txt
 import voice_get_text
@@ -118,7 +117,7 @@ class Ui_MainWindow(object):
         if video_path:
             os.system(f"start {video_path}")
 
-    #点击按钮生成视频调用video_to_text.py和syntheticSpeech.py
+    # 点击按钮生成视频调用 video_to_txt.py 和统一语音合成模块
     def generate_video(self):
         video_path = self.textBrowser.toPlainText()
         save_path = self.textBrowser_2.toPlainText()
@@ -127,9 +126,6 @@ class Ui_MainWindow(object):
             try:
                 wav_path = generateWav.run(video_path, save_path)
                 print("finishi generateWav")
-                #生成消音视频
-                video_without_sound = addNewSound.del_audio(video_path, save_path)
-                print("finish del_audio")
                 #生成字幕文件——————————————————————————————————————————————————————————————————————————————————
                 video_to_txt.run(wav_path, save_path)
                 # 获取下拉框的内容

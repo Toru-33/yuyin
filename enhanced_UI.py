@@ -37,121 +37,13 @@ from PyQt5.QtCore import *
 from PyQt5.QtGui import *
 
 # 导入原有功能模块
-import addNewSound
 import video_to_txt
 import unified_speech_synthesis
 import generateWav
 import batch_processor
 import app_icon
-
-# --- 统一路径管理器 ---
-class SubtitlePathManager:
-    """统一的字幕路径管理器 - 确保所有字幕相关路径的一致性"""
-    
-    def __init__(self, base_path, video_filename=None):
-        self.base_path = os.path.abspath(base_path).replace('\\', '/')
-        self.temp_files = []  # 跟踪临时文件
-        
-        # 生成唯一的文件前缀，避免批量处理时的文件名冲突
-        if video_filename:
-            # 使用视频文件名作为前缀
-            self.file_prefix = os.path.splitext(os.path.basename(video_filename))[0]
-        else:
-            # 使用时间戳作为后备方案
-            import time
-            self.file_prefix = f"video_{int(time.time())}"
-        
-        # 清理文件前缀，移除特殊字符
-        import re
-        self.file_prefix = re.sub(r'[^\w\-_]', '_', self.file_prefix)
-        
-    def get_original_subtitle_path(self):
-        """获取原始字幕文件路径"""
-        return os.path.normpath(os.path.join(self.base_path, f'{self.file_prefix}_subtitle.srt')).replace('\\', '/')
-    
-    def get_translated_subtitle_path(self, conversion_suffix):
-        """获取翻译后字幕文件路径"""
-        return os.path.normpath(os.path.join(self.base_path, f'{self.file_prefix}_subtitle_{conversion_suffix}.srt')).replace('\\', '/')
-    
-    def get_audio_path(self):
-        """获取提取的音频文件路径"""
-        return os.path.normpath(os.path.join(self.base_path, f'{self.file_prefix}_extractedAudio.wav')).replace('\\', '/')
-    
-    def get_video_without_audio_path(self):
-        """获取无声视频文件路径"""
-        return os.path.normpath(os.path.join(self.base_path, f'{self.file_prefix}_videoWithoutAudio.mp4')).replace('\\', '/')
-    
-    def get_output_video_path(self, base_name, conversion_suffix):
-        """获取输出视频文件路径"""
-        name, ext = os.path.splitext(base_name)
-        return os.path.normpath(os.path.join(self.base_path, f"{name}_{conversion_suffix}{ext}")).replace('\\', '/')
-    
-    def get_temp_file_path(self, filename):
-        """获取临时文件路径并跟踪"""
-        # 为临时文件也添加前缀
-        base_name, ext = os.path.splitext(filename)
-        temp_filename = f"{self.file_prefix}_{base_name}{ext}"
-        temp_path = os.path.normpath(os.path.join(self.base_path, temp_filename)).replace('\\', '/')
-        self.temp_files.append(temp_path)
-        return temp_path
-    
-    def get_extracted_audio_filename(self):
-        """获取提取音频的文件名"""
-        return f'{self.file_prefix}_extractedAudio.wav'
-    
-    def get_original_subtitle_filename(self):
-        """获取原始字幕的文件名"""
-        return f'{self.file_prefix}_subtitle.srt'
-    
-    def get_silent_video_filename(self):
-        """获取无声视频的文件名"""
-        return f'{self.file_prefix}_videoWithoutAudio.mp4'
-    
-    def ensure_directory_exists(self):
-        """确保基础目录存在"""
-        try:
-            os.makedirs(self.base_path, exist_ok=True)
-            return True
-        except Exception as e:
-            print(f"创建目录失败 {self.base_path}: {e}")
-            return False
-    
-    def validate_file_exists(self, file_path, file_description="文件"):
-        """验证文件是否存在"""
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"{file_description}不存在: {file_path}")
-        return True
-    
-    def cleanup_temp_files(self):
-        """清理所有临时文件"""
-        cleaned_count = 0
-        for temp_file in self.temp_files:
-            try:
-                if os.path.exists(temp_file):
-                    os.remove(temp_file)
-                    cleaned_count += 1
-                    print(f"已清理临时文件: {temp_file}")
-            except Exception as e:
-                print(f"清理临时文件失败 {temp_file}: {e}")
-        
-        self.temp_files.clear()
-        print(f"临时文件清理完成，共清理 {cleaned_count} 个文件")
-    
-    def get_file_info(self, file_path):
-        """获取文件信息"""
-        try:
-            if os.path.exists(file_path):
-                size = os.path.getsize(file_path)
-                return {
-                    'exists': True,
-                    'size': size,
-                    'size_mb': size / (1024 * 1024),
-                    'path': file_path
-                }
-            else:
-                return {'exists': False, 'path': file_path}
-        except Exception as e:
-            return {'exists': False, 'error': str(e), 'path': file_path}
+from utils.path_manager import SubtitlePathManager
+from utils.enhanced_slider import EnhancedSlider
 
 # --- 增强的文件操作工具类 ---
 class FileOperationHelper:
@@ -1436,9 +1328,8 @@ class ProcessThread(QThread):
             self.progress.emit(10, "正在提取音频...")
             
             # 使用路径管理器获取音频文件路径 - 传递自定义文件名
-            expected_audio_path = self.path_manager.get_audio_path()
             wav_path = generateWav.run(
-                self.video_path, 
+                self.video_path,
                 self.save_path,
                 self.path_manager.get_extracted_audio_filename()
             )
@@ -1450,23 +1341,15 @@ class ProcessThread(QThread):
             
             print(f"音频文件已生成: {wav_path} ({audio_info['size_mb']:.2f}MB)")
             
-            # --- 步骤 2: 生成无声视频 ---
+            # --- 步骤 2: 准备视频流 ---
             if not self._check_pause_state(): return
-            self.progress.emit(20, "正在生成无声视频...")
-            
-            expected_video_path = self.path_manager.get_video_without_audio_path()
-            video_without_sound = addNewSound.del_audio(
-                self.video_path, 
-                self.save_path,
-                self.path_manager.get_silent_video_filename()
-            )
-            
-            # 验证无声视频文件
-            video_info = self.path_manager.get_file_info(video_without_sound)
+            self.progress.emit(20, "正在准备视频流...")
+
+            video_info = self.path_manager.get_file_info(self.video_path)
             if not video_info['exists']:
-                raise FileNotFoundError(f"无声视频生成失败: {video_without_sound}")
-            
-            print(f"无声视频已生成: {video_without_sound} ({video_info['size_mb']:.2f}MB)")
+                raise FileNotFoundError(f"视频文件不存在: {self.video_path}")
+
+            print(f"将直接使用原始视频: {self.video_path} ({video_info['size_mb']:.2f}MB)")
             
             # --- 步骤 3: 语音识别 ---
             if not self._check_pause_state(): return
@@ -1549,8 +1432,8 @@ class ProcessThread(QThread):
                     self.progress.emit(progress, message)
             
             generated_video_path = synthesis.process_video(
-                video_without_sound, subtitle_file, final_video_path,
-                conversion_type=actual_conversion_type, voice_type=voice_type, 
+                self.video_path, subtitle_file, final_video_path,
+                conversion_type=actual_conversion_type, voice_type=voice_type,
                 speed=speed, volume=volume, progress_callback=progress_callback,
                 existing_audio_path=wav_path, quality=quality  # 传递质量参数
             )
