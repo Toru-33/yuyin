@@ -56,6 +56,84 @@ def get_format_time(time_long):
             mymilsec = time_long - mysecond * 1000
             return "00:00:%s,%s" % (mysecond, mymilsec)
 
+# ============ 优化3: 句子合并的最大长度限制（根据语言）============
+MAX_SEGMENT_LENGTH = {
+    'chinese': 40,    # 中文40字
+    'english': 80,    # 英文80字符
+    'default': 50     # 默认50字符
+}
+
+def is_sentence_boundary(text):
+    """
+    判断是否是句子结尾（优化3：语义断句检测）
+    text: 要检测的文本
+    return: True表示是句子边界，不应该再合并
+    """
+    if not text:
+        return False
+    
+    text = text.strip()
+    
+    # 中文句子结尾标点
+    if text.endswith(('。', '！', '？', '…', '、', '；')):
+        return True
+    
+    # 英文句子结尾（需要排除缩写，长度>3）
+    if text.endswith(('.', '!', '?', ';')) and len(text) > 3:
+        return True
+    
+    # 常见的自然停顿词（用于判断是否应该断句）
+    pause_words_cn = ['但是', '然后', '所以', '因此', '而且', '另外', '不过', '可是']
+    pause_words_en = ['however', 'but', 'so', 'therefore', 'and', 'also', 'moreover']
+    
+    text_lower = text.lower()
+    for word in pause_words_cn + pause_words_en:
+        if text_lower.endswith(word):
+            return True
+    
+    return False
+
+
+# ============ 优化5: 噪音过滤功能 ============
+def filter_noise_text(text):
+    """
+    过滤可能的噪音识别结果
+    text: 要过滤的文本
+    return: 过滤后的文本，如果是噪音则返回空字符串
+    """
+    if not text:
+        return ""
+    
+    text_stripped = text.strip()
+    
+    # 过滤过短的结果（可能是噪音）
+    if len(text_stripped) < 2:
+        return ""
+    
+    # 过滤重复字符（"啊啊啊啊"可能是噪音）
+    # 如果一个字符串只有1-2个不同的字符，且长度>3，可能是噪音
+    unique_chars = set(text_stripped)
+    if len(unique_chars) <= 2 and len(text_stripped) > 3:
+        # 但要排除正常的重复词，如"哈哈"、"呵呵"
+        normal_repeats = ['哈哈', '呵呵', '嘿嘿', '嗯嗯', 'haha', 'hehe']
+        if text_stripped.lower() not in normal_repeats:
+            return ""
+    
+    # 过滤常见噪音词
+    noise_words = [
+        '嗯', '啊', '呃', '额', '哦', '诶', '嘶', '唔',  # 中文语气词
+        'um', 'uh', 'er', 'eh', 'hmm', 'umm'  # 英文语气词
+    ]
+    if text_stripped.lower() in noise_words:
+        return ""
+    
+    # 过滤单个标点符号
+    if len(text_stripped) == 1 and not text_stripped.isalnum():
+        return ""
+    
+    return text_stripped
+
+
 def run(video_path, save_path='./', output_filename=None):
     """
     语音识别主函数 - 优化版
@@ -86,14 +164,17 @@ def run(video_path, save_path='./', output_filename=None):
         # 解析API返回的数据
         data_list = json.loads(myresult['data'])
         
-        # 清理数据，移除问题字符
+        # ============ 优化5: 应用噪音过滤 ============
+        # 清理数据，移除问题字符和噪音
         for item in data_list:
             if 'onebest' in item:
                 # 清理文本，移除不必要的字符，但保持原始内容
                 text = item['onebest']
                 # 移除可能的控制字符，但保持正常的标点符号
                 text = ''.join(char for char in text if char.isprintable() or char.isspace())
-                item['onebest'] = text.strip()
+                # 应用噪音过滤
+                text = filter_noise_text(text)
+                item['onebest'] = text
         
         # 清理字符串数据
         for d in data_list:
@@ -150,7 +231,7 @@ def run(video_path, save_path='./', output_filename=None):
         raise
 
 def merge_short_segments(data_list):
-    """合并短句子为完整句子，提高翻译质量"""
+    """合并短句子为完整句子，提高翻译质量（优化3：智能语义断句）"""
     if not data_list:
         return data_list
     
@@ -179,14 +260,19 @@ def merge_short_segments(data_list):
             time_gap = int(item['bg']) - int(current_segment['ed'])
             current_text = current_segment['onebest']
             
-            # 合并条件：
+            # ============ 优化3: 智能合并判断 ============
+            # 检测语言类型
+            is_chinese = any('\u4e00' <= c <= '\u9fff' for c in current_text + text)
+            max_len = MAX_SEGMENT_LENGTH['chinese'] if is_chinese else MAX_SEGMENT_LENGTH['english']
+            
+            # 改进的合并条件：
             # 1. 时间间隔小于2秒
-            # 2. 当前段落长度小于50字符
-            # 3. 新文本不是以句号、问号、感叹号结尾
+            # 2. 当前段落长度未达到语言相关的最大值
+            # 3. 当前段落不是句子结尾（使用is_sentence_boundary判断）
             should_merge = (
                 time_gap < 2000 and  # 2秒内
-                len(current_text) < 50 and  # 当前段落不太长
-                not current_text.endswith(('.', '。', '!', '！', '?', '？'))
+                len(current_text) < max_len and  # 长度未超限（根据语言）
+                not is_sentence_boundary(current_text)  # 不是句子边界（语义检测）
             )
             
             if should_merge:
@@ -195,7 +281,7 @@ def merge_short_segments(data_list):
                 # 智能添加空格或连接
                 if current_text and text:
                     # 如果是中文，直接连接；如果是英文，添加空格
-                    if any('\u4e00' <= char <= '\u9fff' for char in current_text + text):
+                    if is_chinese:
                         current_segment['onebest'] = current_text + text
                     else:
                         current_segment['onebest'] = current_text + ' ' + text
@@ -213,6 +299,7 @@ def merge_short_segments(data_list):
         merged_segments.append(current_segment)
     
     return merged_segments
+
 
 # 测试代码
 if __name__ == "__main__":

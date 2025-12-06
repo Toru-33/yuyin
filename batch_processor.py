@@ -15,9 +15,19 @@ import json
 import threading
 import re
 import time
+import tempfile
+import uuid
 from PyQt5.QtWidgets import *
 from PyQt5.QtCore import *
 from PyQt5.QtGui import *
+# 语音试听功能依赖检查
+try:
+    from PyQt5.QtMultimedia import QSoundEffect
+    QT_MULTIMEDIA_AVAILABLE = True
+except ImportError:
+    QT_MULTIMEDIA_AVAILABLE = False
+    print("⚠️ PyQt5.QtMultimedia 不可用，批处理语音试听功能将使用系统默认播放器")
+from PyQt5.QtCore import QUrl
 
 # 导入处理模块
 import addNewSound
@@ -28,103 +38,200 @@ import voice_get_text
 import unified_speech_synthesis
 import generateWav
 
+# 导入UI组件
+from enhanced_UI import EnhancedSlider
+
 # 导入配置管理器
 
 import config_manager
 CONFIG_MANAGER_AVAILABLE = True
 
+# ============ 优化1: 处理阶段图标 ============
+STAGE_ICONS = {
+    "提取音频": "🎵",
+    "语音识别": "🎤",
+    "翻译": "🌐",
+    "语音合成": "🔊",
+    "字幕嵌入": "📝"
+}
 
-# --- 增强滑块组件 (从enhanced_UI.py复制) ---
-class EnhancedSlider(QWidget):
-    """增强的滑块组件，支持箭头调节和双击输入"""
-    valueChanged = pyqtSignal(int)
+# ============ 优化2: 处理步骤的时间权重（百分比）============
+# 用于更准确地计算进度条
+STEP_WEIGHTS = {
+    "提取音频": 5,      # 5% - 很快
+    "语音识别": 40,     # 40% - 最耗时
+    "翻译": 10,         # 10% - 较快
+    "语音合成": 30,     # 30% - 耗时
+    "字幕嵌入": 15      # 15% - 中等
+}
+
+
+# ============ 优化7: 心跳线程 - 显示动画提示程序正在运行 ============
+class HeartbeatWorker(QThread):
+    """心跳线程，定期发送信号显示处理中的动画"""
+    tick = pyqtSignal(str)
     
-    def __init__(self, minimum=0, maximum=100, value=50, step=5, suffix="%", parent=None):
+    def __init__(self):
+        super().__init__()
+        self.is_running = True
+    
+    def run(self):
+        dots = 0
+        animations = ["", ".", "..", "..."]
+        while self.is_running:
+            message = "处理中" + animations[dots % 4]
+            self.tick.emit(message)
+            dots += 1
+            time.sleep(0.5)
+    
+    def stop(self):
+        self.is_running = False
+
+
+class VoicePreviewWorker(QThread):
+    """后台生成试听音频的线程（带缓存机制）"""
+    completed = pyqtSignal(str)  # 生成的音频文件路径
+    failed = pyqtSignal(str)
+
+    def __init__(self, sample_text, voice_type, speed, volume, quality, parent=None):
         super().__init__(parent)
-        self.minimum = minimum
-        self.maximum = maximum
-        self.step = step
-        self.suffix = suffix
-        self.current_value = value
+        self.sample_text = sample_text
+        self.voice_type = voice_type
+        self.speed = speed
+        self.volume = volume
+        self.quality = quality
+
+        # 创建缓存键
+        self.cache_key = self._generate_cache_key()
+        self.cache_file = os.path.join(tempfile.gettempdir(), f"voice_cache_{self.cache_key}.wav")
+
+        # 检查缓存是否存在
+        if os.path.exists(self.cache_file):
+            # 使用缓存文件
+            self.output_path = self.cache_file
+            print(f"🎵 使用语音缓存: {self.cache_key}")
+        else:
+            # 生成新文件
+            self.output_path = os.path.join(tempfile.gettempdir(), f"voice_preview_{uuid.uuid4().hex}.wav")
+
+    def _generate_cache_key(self):
+        """生成缓存键"""
+        import hashlib
+        # 基于文本内容、语音参数生成唯一键
+        cache_str = f"{self.sample_text}_{self.voice_type}_{self.speed}_{self.volume}_{self.quality}"
+        return hashlib.md5(cache_str.encode('utf-8')).hexdigest()[:16]
+
+    def run(self):
+        try:
+            # 如果已有缓存，直接使用
+            if os.path.exists(self.cache_file):
+                self.completed.emit(self.cache_file)
+                return
+
+            synthesis = unified_speech_synthesis.UnifiedSpeechSynthesis()
+            success = synthesis.synthesize_text(
+                self.sample_text,
+                self.output_path,
+                voice_type=self.voice_type,
+                speed=self.speed,
+                volume=self.volume,
+                quality=self.quality
+            )
+            if success and os.path.exists(self.output_path):
+                # 保存到缓存
+                try:
+                    import shutil
+                    shutil.copy2(self.output_path, self.cache_file)
+                    print(f"💾 语音试听已缓存: {self.cache_key}")
+                except Exception as e:
+                    print(f"⚠️ 缓存保存失败: {e}")
+
+                self.completed.emit(self.output_path)
+            else:
+                raise Exception("语音试听生成失败")
+        except Exception as exc:
+            try:
+                if os.path.exists(self.output_path):
+                    os.remove(self.output_path)
+            except Exception:
+                pass
+            self.failed.emit(str(exc))
+
+
+class SubtitleReviewDialog(QDialog):
+    """允许用户审查/编辑字幕的对话框"""
+
+    def __init__(self, file_name, subtitle_content, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"字幕审核 - {file_name}")
+        self.resize(720, 520)
+        layout = QVBoxLayout(self)
+
+        info_label = QLabel("请检查并修改字幕内容：")
+        info_label.setStyleSheet("font-weight: bold; color: #333;")
+        layout.addWidget(info_label)
+
+        self.editor = QPlainTextEdit()
+        self.editor.setPlainText(subtitle_content or "")
+        self.editor.setLineWrapMode(QPlainTextEdit.NoWrap)
+        layout.addWidget(self.editor, 1)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box.button(QDialogButtonBox.Ok).setText("提交")
+        button_box.button(QDialogButtonBox.Cancel).setText("取消")
+        button_box.accepted.connect(self.accept)
+        button_box.rejected.connect(self.reject)
+        # 添加导入字幕按钮
+        import_btn = QPushButton("导入字幕")
+        import_btn.setIcon(self.style().standardIcon(QStyle.SP_DialogOpenButton))
+        import_btn.clicked.connect(self.importSubtitle)
         
-        self.setupUI()
+        button_layout = QHBoxLayout()
+        button_layout.addWidget(import_btn)
+        button_layout.addStretch()
+        button_layout.addWidget(button_box)
         
-    def setupUI(self):
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        
-        # 减少按钮
-        self.decrease_btn = QPushButton()
-        self.decrease_btn.setIcon(self.style().standardIcon(QStyle.SP_ArrowLeft))
-        self.decrease_btn.setFixedSize(24, 24)
-        self.decrease_btn.setToolTip(f"减少 {self.step}{self.suffix}")
-        self.decrease_btn.clicked.connect(self.decreaseValue)
-        
-        # 滑块
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setRange(self.minimum, self.maximum)
-        self.slider.setValue(self.current_value)
-        self.slider.valueChanged.connect(self.onSliderChanged)
-        
-        # 增加按钮
-        self.increase_btn = QPushButton()
-        self.increase_btn.setIcon(self.style().standardIcon(QStyle.SP_ArrowRight))
-        self.increase_btn.setFixedSize(24, 24)
-        self.increase_btn.setToolTip(f"增加 {self.step}{self.suffix}")
-        self.increase_btn.clicked.connect(self.increaseValue)
-        
-        # 数值标签（支持双击输入）
-        self.value_label = QLabel(f"{self.current_value}{self.suffix}")
-        self.value_label.setFixedWidth(50)
-        self.value_label.setAlignment(Qt.AlignCenter)
-        self.value_label.setStyleSheet("font-weight: bold; color: #0078D7; font-size: 12px;")
-        self.value_label.setToolTip("双击输入自定义数值")
-        
-        # 安装事件过滤器以支持双击
-        self.value_label.installEventFilter(self)
-        
-        layout.addWidget(self.decrease_btn)
-        layout.addWidget(self.slider, 1)
-        layout.addWidget(self.increase_btn)
-        layout.addWidget(self.value_label)
-        
-    def eventFilter(self, obj, event):
-        if obj == self.value_label and event.type() == QEvent.MouseButtonDblClick:
-            self.openInputDialog()
-            return True
-        return super().eventFilter(obj, event)
-    
-    def openInputDialog(self):
-        """打开输入对话框"""
-        value, ok = QInputDialog.getInt(
-            self, "输入数值", 
-            f"请输入数值 ({self.minimum}-{self.maximum}):", 
-            self.current_value, self.minimum, self.maximum
-        )
-        if ok:
-            self.setValue(value)
-    
-    def decreaseValue(self):
-        new_value = max(self.minimum, self.current_value - self.step)
-        self.setValue(new_value)
-    
-    def increaseValue(self):
-        new_value = min(self.maximum, self.current_value + self.step)
-        self.setValue(new_value)
-    
-    def onSliderChanged(self, value):
-        self.setValue(value)
-    
-    def setValue(self, value):
-        value = max(self.minimum, min(self.maximum, value))
-        self.current_value = value
-        self.slider.setValue(value)
-        self.value_label.setText(f"{value}{self.suffix}")
-        self.valueChanged.emit(value)
-    
-    def value(self):
-        return self.current_value
+        layout.addLayout(button_layout)
+
+    def importSubtitle(self):
+        """导入外部字幕文件"""
+        try:
+            file_path, _ = QFileDialog.getOpenFileName(
+                self, "选择字幕文件", "",
+                "字幕文件 (*.srt);;所有文件 (*.*)"
+            )
+            
+            if not file_path:
+                return
+                
+            # 读取字幕内容
+            try:
+                content = ""
+                # 尝试不同编码
+                for encoding in ['utf-8', 'gbk', 'utf-16']:
+                    try:
+                        with open(file_path, 'r', encoding=encoding) as f:
+                            content = f.read()
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                
+                if not content:
+                    raise Exception("无法读取文件内容（编码识别失败）")
+                    
+                self.editor.setPlainText(content)
+                QMessageBox.information(self, "成功", "已导入外部字幕内容")
+                
+            except Exception as e:
+                QMessageBox.critical(self, "错误", f"读取字幕文件失败: {str(e)}")
+                
+        except Exception as e:
+            print(f"导入字幕失败: {e}")
+
+    def getText(self):
+        return self.editor.toPlainText()
+
+
 
 class BatchProcessThread(QThread):
     """批量处理线程"""
@@ -134,14 +241,16 @@ class BatchProcessThread(QThread):
     all_completed = pyqtSignal()
     subtitle_generated = pyqtSignal(str, str, str)  # (file_path, subtitle_type, content)
     step_progress = pyqtSignal(str, str)  # (step_name, detail_message)
+    review_requested = pyqtSignal(str, str, str)  # (file_path, subtitle_file, content)
     
-    def __init__(self, file_list, output_dir, file_configs=None, global_config=None, concurrent_count=1):
+    def __init__(self, file_list, output_dir, file_configs=None, global_config=None, concurrent_count=1, manual_subtitles=None):
         super().__init__()
         self.file_list = file_list
         self.output_dir = output_dir
         self.file_configs = file_configs or {}  # 单独配置字典
         self.global_config = global_config  # 统一配置
         self.concurrent_count = max(1, min(4, concurrent_count))  # 限制在1-4之间
+        self.manual_subtitles = manual_subtitles or {}  # 手动关联的字幕 {video_path: subtitle_path}
         self.is_running = True
         
     def detectLanguage(self, text):
@@ -302,12 +411,33 @@ class BatchProcessThread(QThread):
             if not wav_path or not os.path.exists(wav_path):
                 return False, "音频提取失败 - 请检查视频文件是否包含音频轨道"
             
-            # 2. 语音识别
-            self.step_progress.emit("步骤 2/3", f"正在识别语音，需要较长时间...")
-            import video_to_txt
+            # 2. 语音识别 (或使用外部字幕)
+            
+            # 检查是否有手动关联的外部字幕
+            normalized_video_path = os.path.normpath(os.path.abspath(video_file)).replace('\\', '/')
+            external_subtitle = self.manual_subtitles.get(normalized_video_path)
             
             subtitle_filename = f'{clean_name}_subtitle.srt'
-            subtitle_file = video_to_txt.run(wav_path, file_output_dir, subtitle_filename)
+            subtitle_file = os.path.join(file_output_dir, subtitle_filename)
+            
+            if external_subtitle and os.path.exists(external_subtitle):
+                self.step_progress.emit("步骤 2/3", f"正在加载外部字幕: {os.path.basename(external_subtitle)}")
+                print(f"使用外部字幕: {external_subtitle}")
+                
+                try:
+                    import shutil
+                    shutil.copy2(external_subtitle, subtitle_file)
+                    print(f"外部字幕已复制到: {subtitle_file}")
+                except Exception as e:
+                    print(f"复制外部字幕失败: {e}")
+                    # 如果复制失败，回退到语音识别
+                    self.step_progress.emit("步骤 2/3", f"加载外部字幕失败，开始语音识别...")
+                    import video_to_txt
+                    subtitle_file = video_to_txt.run(wav_path, file_output_dir, subtitle_filename)
+            else:
+                self.step_progress.emit("步骤 2/3", f"正在识别语音，需要较长时间...")
+                import video_to_txt
+                subtitle_file = video_to_txt.run(wav_path, file_output_dir, subtitle_filename)
             
             if not subtitle_file or not os.path.exists(subtitle_file):
                 return False, "语音识别失败 - 请检查API配置或音频质量"
@@ -747,6 +877,23 @@ class BatchProcessDialog(QDialog):
         # 新增：文件配置字典，存储每个文件的单独配置
         self.file_configs = {}  # {file_path: {'conversion_type': str, 'voice_params': dict}}
         
+        self.manual_subtitles = {}  # {normalized_video_path: subtitle_path}
+
+        self.voice_preview_workers = []
+        if QT_MULTIMEDIA_AVAILABLE:
+            self.voice_preview_effect = QSoundEffect()
+            self.voice_preview_effect.setVolume(0.9)
+        else:
+            self.voice_preview_effect = None
+
+        # ============ 优化1&2: 进度跟踪相关属性 ============
+        self.failed_files = []  # 记录失败的文件信息 [{file, reason, step}]
+        self.start_time = None  # 批处理开始时间
+        self.completed_count = 0  # 已完成文件数量
+        
+        # ============ 优化7: 心跳动画 ============
+        self.heartbeat_worker = None  # 心跳线程
+
         self.setupUi()
         
     def setupUi(self):
@@ -791,10 +938,10 @@ class BatchProcessDialog(QDialog):
         
         # 文件操作按钮（进一步收紧高度）
         file_buttons_container = QWidget()
-        file_buttons_container.setMinimumHeight(36)
+        file_buttons_container.setMinimumHeight(40)
         file_buttons_layout = QHBoxLayout(file_buttons_container)
-        file_buttons_layout.setSpacing(6)
-        file_buttons_layout.setContentsMargins(4, 4, 4, 4)
+        file_buttons_layout.setSpacing(8)
+        file_buttons_layout.setContentsMargins(6, 6, 6, 6)
         
         self.add_files_btn = QPushButton("添加文件")
         self.add_files_btn.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
@@ -823,19 +970,49 @@ class BatchProcessDialog(QDialog):
         # 【优化】移除固定尺寸
         self.clear_btn.setMinimumHeight(30)
         self.clear_btn.setMinimumWidth(60)
+
         
-        self.view_config_btn = QPushButton("查看配置")
-        self.view_config_btn.setIcon(self.style().standardIcon(QStyle.SP_FileDialogInfoView))
-        self.view_config_btn.clicked.connect(self.viewAllConfigurations)
-        # 【优化】移除固定尺寸
-        self.view_config_btn.setMinimumHeight(30)
-        self.view_config_btn.setMinimumWidth(60)
+        # 创建工具下拉菜单按钮（合并字幕操作、配置查看、清缓存等功能）
+        self.tools_menu_btn = QPushButton("工具")
+        self.tools_menu_btn.setIcon(self.style().standardIcon(QStyle.SP_ComputerIcon))
+        self.tools_menu_btn.setMinimumHeight(30)
+        self.tools_menu_btn.setMinimumWidth(70)
+
+        # 创建工具菜单
+        self.tools_menu = QMenu(self.tools_menu_btn)
+        self.tools_menu.addAction("关联字幕", self.attachExternalSubtitle)
+        self.tools_menu.addAction("移除字幕", self.detachExternalSubtitle)
+        self.tools_menu.addSeparator()
+        self.tools_menu.addAction("查看配置", self.viewAllConfigurations)
+        self.tools_menu.addAction("清空缓存", self.clearVoiceCache)
+        self.tools_menu_btn.setMenu(self.tools_menu)
         
+        # 添加显眼的关联字幕按钮
+        self.set_subtitle_btn = QPushButton("关联字幕")
+        self.set_subtitle_btn.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
+        self.set_subtitle_btn.setMinimumHeight(30)
+        self.set_subtitle_btn.setMinimumWidth(80)
+        self.set_subtitle_btn.setToolTip("为选中的文件关联外部字幕，跳过语音识别")
+        self.set_subtitle_btn.clicked.connect(self.attachExternalSubtitle)
+        self.set_subtitle_btn.setStyleSheet("""
+            QPushButton {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #28a745, stop:1 #218838);
+                color: white;
+                border: 2px solid #28a745;
+                border-radius: 4px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #218838, stop:1 #1e7e34);
+                border-color: #1e7e34;
+            }
+        """)
+
         file_buttons_layout.addWidget(self.add_files_btn)
         file_buttons_layout.addWidget(self.add_folder_btn)
+        file_buttons_layout.addWidget(self.set_subtitle_btn)
         file_buttons_layout.addWidget(self.remove_btn)
         file_buttons_layout.addWidget(self.clear_btn)
-        file_buttons_layout.addWidget(self.view_config_btn)
         file_buttons_layout.addStretch()
         
         # 文件列表
@@ -926,6 +1103,33 @@ class BatchProcessDialog(QDialog):
         progress_layout.addWidget(self.current_file_label)
         progress_layout.addWidget(self.current_file_progress)
         progress_layout.addWidget(self.status_label)
+        
+        # ============ 优化1: 详细进度标签 ============
+        self.detailed_progress_label = QLabel("等待开始...")
+        self.detailed_progress_label.setStyleSheet("""
+            QLabel {
+                font-size: 11px;
+                color: #666;
+                padding: 5px;
+                font-family: 'Consolas', monospace;
+                background-color: #fafafa;
+                border: 1px solid #e9ecef;
+                border-radius: 3px;
+            }
+        """)
+        progress_layout.addWidget(self.detailed_progress_label)
+        
+        # ============ 优化2: 剩余时间显示 ============
+        self.remaining_time_label = QLabel("")
+        self.remaining_time_label.setStyleSheet("""
+            QLabel {
+                font-size: 11px;
+                color: #0078D7;
+                padding: 3px;
+                font-weight: bold;
+            }
+        """)
+        progress_layout.addWidget(self.remaining_time_label)
         
         # 控制按钮
         control_layout = QHBoxLayout()
@@ -1033,8 +1237,11 @@ class BatchProcessDialog(QDialog):
         
         # 配置模式选择 - 左对齐
         config_mode_group = QGroupBox("配置模式")
+        config_mode_group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         config_mode_layout = QVBoxLayout(config_mode_group)
         config_mode_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)  # 左对齐
+        config_mode_layout.setContentsMargins(12, 12, 12, 12)
+        config_mode_layout.setSpacing(8)
         # 对齐右侧整体内容：与下方 config_container 左边缘对齐
         right_layout.setContentsMargins(6, 6, 6, 6)
         
@@ -1054,8 +1261,11 @@ class BatchProcessDialog(QDialog):
         # 配置面板容器
         self.config_container = QWidget()
         config_container_layout = QVBoxLayout(self.config_container)
+        config_container_layout.setContentsMargins(0, 0, 0, 0)
+        config_container_layout.setSpacing(12)
         # 确保右侧容器整体左上对齐
         config_container_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        config_container_layout.addWidget(config_mode_group)
         
         # 文件选择提示（仅在单独配置模式下显示）
         self.file_selection_label = QLabel("请在左侧选择一个文件以配置其参数")
@@ -1089,7 +1299,8 @@ class BatchProcessDialog(QDialog):
         # 转换配置区域 - 左对齐
         conversion_group = QGroupBox("转换设置")
         conversion_layout = QGridLayout(conversion_group)
-        conversion_layout.setSpacing(10)
+        conversion_layout.setSpacing(15)  # 增加间距
+        conversion_layout.setVerticalSpacing(12)  # 增加垂直间距
         conversion_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)  # 左对齐
         
         # 转换类型
@@ -1116,6 +1327,21 @@ class BatchProcessDialog(QDialog):
         ]
         self.voice_combo_cn.addItems(voice_cn_items)
         self.voice_combo_cn.currentTextChanged.connect(self.onConfigChanged)
+
+        self.voice_preview_cn_btn = QToolButton()
+        self.voice_preview_cn_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.voice_preview_cn_btn.setIconSize(QSize(16, 16))
+        self.voice_preview_cn_btn.setToolTip("试听当前中文发音人")
+        self.voice_preview_cn_btn.setAutoRaise(True)
+        self.voice_preview_cn_btn.setFixedSize(24, 24)
+        self.voice_preview_cn_btn.clicked.connect(lambda: self.previewVoice('cn'))
+
+        voice_cn_row = QHBoxLayout()
+        voice_cn_row.setContentsMargins(0, 0, 0, 0)
+        voice_cn_row.setSpacing(6)
+        voice_cn_row.addWidget(self.voice_combo_cn)
+        voice_cn_row.addWidget(self.voice_preview_cn_btn)
+        voice_cn_row.addStretch()
         
         # 英文发音人
         voice_en_label = QLabel("英文发音人:")
@@ -1130,6 +1356,21 @@ class BatchProcessDialog(QDialog):
         ]
         self.voice_combo_en.addItems(voice_en_items)
         self.voice_combo_en.currentTextChanged.connect(self.onConfigChanged)
+
+        self.voice_preview_en_btn = QToolButton()
+        self.voice_preview_en_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.voice_preview_en_btn.setIconSize(QSize(16, 16))
+        self.voice_preview_en_btn.setToolTip("试听当前英文发音人")
+        self.voice_preview_en_btn.setAutoRaise(True)
+        self.voice_preview_en_btn.setFixedSize(24, 24)
+        self.voice_preview_en_btn.clicked.connect(lambda: self.previewVoice('en'))
+
+        voice_en_row = QHBoxLayout()
+        voice_en_row.setContentsMargins(0, 0, 0, 0)
+        voice_en_row.setSpacing(6)
+        voice_en_row.addWidget(self.voice_combo_en)
+        voice_en_row.addWidget(self.voice_preview_en_btn)
+        voice_en_row.addStretch()
         
         # 并发数量
         concurrent_label = QLabel("并发数量:")
@@ -1149,16 +1390,17 @@ class BatchProcessDialog(QDialog):
         conversion_layout.addWidget(conversion_type_label, 0, 0, Qt.AlignLeft)
         conversion_layout.addWidget(self.conversion_combo, 0, 1, Qt.AlignLeft)
         conversion_layout.addWidget(voice_cn_label, 1, 0, Qt.AlignLeft)
-        conversion_layout.addWidget(self.voice_combo_cn, 1, 1, Qt.AlignLeft)
+        conversion_layout.addLayout(voice_cn_row, 1, 1)
         conversion_layout.addWidget(voice_en_label, 2, 0, Qt.AlignLeft)
-        conversion_layout.addWidget(self.voice_combo_en, 2, 1, Qt.AlignLeft)
+        conversion_layout.addLayout(voice_en_row, 2, 1)
         conversion_layout.addWidget(concurrent_label, 3, 0, Qt.AlignLeft)
         conversion_layout.addWidget(self.concurrent_combo, 3, 1, Qt.AlignLeft)
         
         # 语音参数区域 - 左对齐
         voice_params_group = QGroupBox("语音参数")
         voice_params_layout = QGridLayout(voice_params_group)
-        voice_params_layout.setSpacing(10)
+        voice_params_layout.setSpacing(15)  # 增加间距
+        voice_params_layout.setVerticalSpacing(12)  # 增加垂直间距
         voice_params_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)  # 左对齐
         
         # 语速
@@ -1191,79 +1433,156 @@ class BatchProcessDialog(QDialog):
         voice_params_layout.addWidget(quality_label, 2, 0, Qt.AlignLeft)
         voice_params_layout.addWidget(self.quality_combo, 2, 1, Qt.AlignLeft)
 
-                # 字幕嵌入选项与样式
+        # 字幕设置
+        subtitle_settings_group = QGroupBox("字幕设置")
+        subtitle_settings_layout = QVBoxLayout(subtitle_settings_group)
+        subtitle_settings_layout.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        subtitle_settings_layout.setContentsMargins(15, 15, 15, 15)
+        subtitle_settings_layout.setSpacing(15)  # 增加间距
+
+        subtitle_header_layout = QGridLayout()
+        subtitle_header_layout.setContentsMargins(0, 0, 0, 0)
+        subtitle_header_layout.setHorizontalSpacing(12)
+        subtitle_header_layout.setVerticalSpacing(8)
+        subtitle_header_layout.setColumnStretch(1, 1)
+        subtitle_header_layout.setColumnStretch(3, 1)
+
         subtitle_mode_label = QLabel("字幕嵌入:")
         subtitle_mode_label.setStyleSheet("font-weight: bold; color: #333;")
-        subtitle_mode_label.setAlignment(Qt.AlignLeft)
+        subtitle_mode_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.subtitle_mode_combo = QComboBox()
-        self.subtitle_mode_combo.addItems(["不嵌入字幕", "软字幕（可选择）", "硬字幕（烧录到视频）"]) 
-        self.subtitle_mode_combo.setCurrentIndex(0)  # 默认不嵌入
-        self.subtitle_mode_combo.setToolTip("选择字幕嵌入方式：\n• 不嵌入字幕：生成独立的字幕文件\n• 软字幕：嵌入到视频文件中，播放时可选择显示\n• 硬字幕：直接烧录到视频画面中，无法关闭")
+        self.subtitle_mode_combo.addItems(["不嵌入字幕", "软字幕（生成字幕文件）", "硬字幕（烧录到视频）"])
+        self.subtitle_mode_combo.setCurrentIndex(0)
+        self.subtitle_mode_combo.setToolTip(
+            "选择字幕嵌入方式。\n"
+            "• 不嵌入字幕：仅生成字幕文件。\n"
+            "• 软字幕：生成字幕文件，可在播放器中选择显示。\n"
+            "• 硬字幕：字幕将烧录进视频，无法关闭。"
+        )
         self.subtitle_mode_combo.currentTextChanged.connect(self.onConfigChanged)
 
-        # 双语字幕选项
         bilingual_label = QLabel("双语字幕:")
         bilingual_label.setStyleSheet("font-weight: bold; color: #333;")
-        bilingual_label.setAlignment(Qt.AlignLeft)
+        bilingual_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.bilingual_checkbox = QCheckBox("生成双语对照字幕")
-        self.bilingual_checkbox.setToolTip("仅在语言转换时生效，生成原文和译文上下对照的字幕")
+        self.bilingual_checkbox.setToolTip("启用后会同时生成原文与译文字幕。")
         self.bilingual_checkbox.stateChanged.connect(self.onConfigChanged)
 
-        # 样式设置（仅硬字幕生效）
+        subtitle_header_layout.addWidget(subtitle_mode_label, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        subtitle_header_layout.addWidget(self.subtitle_mode_combo, 0, 1, Qt.AlignLeft | Qt.AlignVCenter)
+        
+        # 移动双语字幕选项到第二行，并控制可见性
+        self.bilingual_label = QLabel("双语字幕:")
+        self.bilingual_label.setStyleSheet("font-weight: bold; color: #333;")
+        self.bilingual_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        subtitle_header_layout.addWidget(self.bilingual_label, 1, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        
+        self.bilingual_checkbox = QCheckBox("生成双语对照字幕")
+        self.bilingual_checkbox.setToolTip("启用后会同时生成原文与译文字幕。")
+        self.bilingual_checkbox.stateChanged.connect(self.onConfigChanged)
+        self.bilingual_checkbox.stateChanged.connect(lambda: self.showSubtitlePreview())  # 更新预览
+        subtitle_header_layout.addWidget(self.bilingual_checkbox, 1, 1, 1, 3, Qt.AlignLeft | Qt.AlignVCenter)
+
+        subtitle_settings_layout.addLayout(subtitle_header_layout)
+
         self.subtitle_style_container = QWidget()
         style_layout = QGridLayout(self.subtitle_style_container)
-        style_layout.setContentsMargins(0,0,0,0)
-        style_layout.setSpacing(6)
+        style_layout.setContentsMargins(0, 0, 0, 0)
+        style_layout.setHorizontalSpacing(12)
+        style_layout.setVerticalSpacing(8)
+        style_layout.setColumnStretch(1, 1)
+        style_layout.setColumnStretch(3, 1)
 
+        font_label = QLabel("字体:")
         self.subtitle_font_combo = QFontComboBox()
-        self.subtitle_font_size = QSpinBox(); self.subtitle_font_size.setRange(8,96); self.subtitle_font_size.setValue(20)
-        self.subtitle_font_color_btn = QPushButton("字体颜色")
-        self.subtitle_outline_color_btn = QPushButton("描边颜色")
-        self.subtitle_outline_width = QSpinBox(); self.subtitle_outline_width.setRange(0,10); self.subtitle_outline_width.setValue(1)
-        self.subtitle_position_combo = QComboBox(); self.subtitle_position_combo.addItems(["底部居中","顶部居中","中部居中","左下","右下","左上","右上","左中","右中"]) 
 
-        def pick_color(btn):
-            color = QColorDialog.getColor(Qt.white, self, "选择颜色")
-            if color.isValid():
-                btn.setStyleSheet(f"background-color: {color.name()};")
-                btn.setProperty('pickedColor', color.name())
+        size_label = QLabel("字号:")
+        self.subtitle_font_size = QSpinBox()
+        self.subtitle_font_size.setRange(8, 96)
+        self.subtitle_font_size.setValue(20)
 
-        self.subtitle_font_color_btn.clicked.connect(lambda: pick_color(self.subtitle_font_color_btn))
-        self.subtitle_outline_color_btn.clicked.connect(lambda: pick_color(self.subtitle_outline_color_btn))
+        font_color_label = QLabel("字体颜色:")
+        self.subtitle_font_color_btn = self._createSubtitleColorSwatch("#FFFFFF")
 
-        r = 0
-        style_layout.addWidget(QLabel("字体:"), r, 0, Qt.AlignLeft); style_layout.addWidget(self.subtitle_font_combo, r, 1, Qt.AlignLeft)
-        r += 1
-        style_layout.addWidget(QLabel("字号:"), r, 0, Qt.AlignLeft); style_layout.addWidget(self.subtitle_font_size, r, 1, Qt.AlignLeft)
-        r += 1
-        style_layout.addWidget(QLabel("颜色:"), r, 0, Qt.AlignLeft); style_layout.addWidget(self.subtitle_font_color_btn, r, 1, Qt.AlignLeft)
-        r += 1
-        style_layout.addWidget(QLabel("描边颜色:"), r, 0, Qt.AlignLeft); style_layout.addWidget(self.subtitle_outline_color_btn, r, 1, Qt.AlignLeft)
-        r += 1
-        style_layout.addWidget(QLabel("描边宽度:"), r, 0, Qt.AlignLeft); style_layout.addWidget(self.subtitle_outline_width, r, 1, Qt.AlignLeft)
-        r += 1
-        style_layout.addWidget(QLabel("位置:"), r, 0, Qt.AlignLeft); style_layout.addWidget(self.subtitle_position_combo, r, 1, Qt.AlignLeft)
+        outline_color_label = QLabel("描边颜色:")
+        self.subtitle_outline_color_btn = self._createSubtitleColorSwatch("#000000")
+
+        outline_width_label = QLabel("描边宽度:")
+        self.subtitle_outline_width = QSpinBox()
+        self.subtitle_outline_width.setRange(0, 10)
+        self.subtitle_outline_width.setValue(1)
+
+        position_label = QLabel("位置:")
+        subtitle_field_labels = [font_label, size_label, font_color_label, outline_color_label, outline_width_label, position_label]
+        for lbl in subtitle_field_labels:
+            lbl.setStyleSheet("font-weight: bold; color: #333;")
+            lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.subtitle_position_combo = QComboBox()
+        self.subtitle_position_combo.addItems(["底部居中", "顶部居中", "中部居中", "左下", "右下", "左上", "右上", "左中", "右中"])
+
+        self.subtitle_font_combo.setMinimumWidth(180)
+        self.subtitle_font_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.subtitle_font_size.setMaximumWidth(100)
+        self.subtitle_outline_width.setMaximumWidth(100)
+        self.subtitle_position_combo.setMinimumWidth(140)
+        self.subtitle_position_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+        style_layout.addWidget(font_label, 0, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(self.subtitle_font_combo, 0, 1, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(size_label, 0, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(self.subtitle_font_size, 0, 3, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(font_color_label, 1, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(self.subtitle_font_color_btn, 1, 1, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(outline_color_label, 1, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(self.subtitle_outline_color_btn, 1, 3, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(outline_width_label, 2, 0, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(self.subtitle_outline_width, 2, 1, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(position_label, 2, 2, Qt.AlignLeft | Qt.AlignVCenter)
+        style_layout.addWidget(self.subtitle_position_combo, 2, 3, Qt.AlignLeft | Qt.AlignVCenter)
+
+        self.subtitle_preview_label = QLabel()
+        self.subtitle_preview_label.setMinimumHeight(140)
+        self.subtitle_preview_label.setAlignment(Qt.AlignCenter)
+        self.subtitle_preview_label.setStyleSheet(
+            "background-color: #202020; border: 1px solid #d0d0d0; border-radius: 6px; color: #ffffff;"
+        )
+        self.subtitle_preview_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        style_layout.addWidget(self.subtitle_preview_label, 3, 0, 1, 4)
+
+        subtitle_settings_layout.addWidget(self.subtitle_style_container)
+        subtitle_settings_layout.addStretch()
+
+        def _toggle_subtitle_style():
+            mode = self.subtitle_mode_combo.currentText()
+            show_style = mode == "硬字幕（烧录到视频）"
+            show_bilingual = mode in ["软字幕（生成字幕文件）", "硬字幕（烧录到视频）"]
+            
+            self.subtitle_style_container.setVisible(show_style)
+            self.subtitle_preview_label.setVisible(show_style)
+            
+            # 控制双语字幕选项的可见性
+            if hasattr(self, 'bilingual_checkbox'):
+                self.bilingual_checkbox.setVisible(show_bilingual)
+            if hasattr(self, 'bilingual_label'):
+                self.bilingual_label.setVisible(show_bilingual)
+            
+            if show_style:
+                self.showSubtitlePreview()
+
+        self.subtitle_mode_combo.currentTextChanged.connect(lambda _: _toggle_subtitle_style())
+        _toggle_subtitle_style()
+
+        def _style_changed():
+            self._onSubtitleStyleChanged()
+
+        self.subtitle_font_combo.currentFontChanged.connect(lambda _: _style_changed())
+        self.subtitle_font_size.valueChanged.connect(lambda _: _style_changed())
+        self.subtitle_outline_width.valueChanged.connect(lambda _: _style_changed())
+        self.subtitle_position_combo.currentTextChanged.connect(lambda _: _style_changed())
+        QTimer.singleShot(0, self.showSubtitlePreview)
         
-        voice_params_layout.addWidget(subtitle_mode_label, 3, 0, Qt.AlignLeft)
-        voice_params_layout.addWidget(self.subtitle_mode_combo, 3, 1, Qt.AlignLeft)
-        voice_params_layout.addWidget(bilingual_label, 4, 0, Qt.AlignLeft)
-        voice_params_layout.addWidget(self.bilingual_checkbox, 4, 1, Qt.AlignLeft)
-        # 将样式容器作为一行（默认隐藏）
-        voice_params_layout.addWidget(self.subtitle_style_container, 5, 0, 1, 2)
-        self.subtitle_style_container.setVisible(False)
-
-        # 绑定可见性联动
-        def _toggle():
-            show = self.subtitle_mode_combo.currentText() == "硬字幕（烧录到视频）"
-            self.subtitle_style_container.setVisible(show)
-        self.subtitle_mode_combo.currentTextChanged.connect(lambda _: _toggle())
-        _toggle()
-
-        # 将“字幕预览”按钮移动到上方样式区域，便于单独配置时每个文件独立预览
-        preview_btn = QPushButton("字幕预览")
-        preview_btn.setMaximumWidth(100)
-        preview_btn.clicked.connect(self.showSubtitlePreview)
-        voice_params_layout.addWidget(preview_btn, 6, 0, 1, 2, Qt.AlignLeft)
+        # 初始化双语字幕选项的可见性
+        _toggle_subtitle_style()
         
         # 配置操作按钮
         config_buttons_layout = QHBoxLayout()
@@ -1314,8 +1633,14 @@ class BatchProcessDialog(QDialog):
         original_subtitle_layout.setContentsMargins(5, 5, 5, 5)
         
         self.original_subtitle_text = QTextEdit()
-        self.original_subtitle_text.setPlaceholderText("原始字幕将在处理时显示...")
-        self.original_subtitle_text.setReadOnly(True)
+        self.original_subtitle_text.setPlaceholderText(
+            "原始字幕将在处理时显示...\n\n"
+            "💡 提示：\n"
+            "  • 关联字幕后内容会显示在这里\n"
+            "  • 您可以直接编辑修改字幕内容\n"
+            "  • 编辑后的内容将在处理时自动使用"
+        )
+        self.original_subtitle_text.setReadOnly(False)  # 允许编辑
         self.original_subtitle_text.setStyleSheet("""
             QTextEdit {
                 border: 1px solid #ddd;
@@ -1367,10 +1692,6 @@ class BatchProcessDialog(QDialog):
         
         subtitle_buttons_layout.addWidget(self.clear_subtitles_btn)
         subtitle_buttons_layout.addWidget(self.export_subtitle_btn)
-        self.preview_style_btn = QPushButton("字幕预览")
-        self.preview_style_btn.setMaximumWidth(80)
-        self.preview_style_btn.clicked.connect(self.showSubtitlePreview)
-        subtitle_buttons_layout.addWidget(self.preview_style_btn)
         subtitle_buttons_layout.addStretch()
         
         subtitle_layout.addLayout(subtitle_file_layout)
@@ -1385,12 +1706,12 @@ class BatchProcessDialog(QDialog):
         config_container_layout.addWidget(self.current_config_file_label)
         config_container_layout.addWidget(conversion_group)
         config_container_layout.addWidget(voice_params_group)
+        config_container_layout.addWidget(subtitle_settings_group)
         config_container_layout.addLayout(config_buttons_layout)
         # 将字幕模块与其它配置保持左对齐一致
         config_container_layout.addWidget(subtitle_group)
         config_container_layout.addStretch()
         
-        right_layout.addWidget(config_mode_group)
         right_layout.addWidget(self.config_container)
         
         # 【优化】使用QScrollArea包裹左右面板，保证在小屏下可滚动
@@ -1428,16 +1749,17 @@ class BatchProcessDialog(QDialog):
                 added_count = 0
                 for file_path in files:
                     # 标准化路径格式，确保重复检查的准确性
-                    normalized_path = os.path.normpath(os.path.abspath(file_path)).replace('\\', '/')
+                    normalized_path = self.normalizePath(file_path)
                     
                     # 检查是否已存在（使用标准化路径比较）
-                    normalized_existing_paths = [os.path.normpath(os.path.abspath(p)).replace('\\', '/') for p in self.file_list]
+                    normalized_existing_paths = [self.normalizePath(p) for p in self.file_list]
                     
                     if normalized_path not in normalized_existing_paths:
                         self.file_list.append(file_path)  # 保存原始路径
                         item = QListWidgetItem(os.path.basename(file_path))
                         item.setData(Qt.UserRole, file_path)
                         item.setToolTip(file_path)
+                        self.refreshFileItemSubtitleStatus(item)
                         self.file_list_widget.addItem(item)
                         added_count += 1
                 
@@ -1469,14 +1791,14 @@ class BatchProcessDialog(QDialog):
                 skipped_count = 0
                 
                 # 预先标准化现有文件路径列表
-                normalized_existing_paths = [os.path.normpath(os.path.abspath(p)).replace('\\', '/') for p in self.file_list]
+                normalized_existing_paths = [self.normalizePath(p) for p in self.file_list]
                 
                 for root, dirs, files in os.walk(folder_path):
                     for file in files:
                         if any(file.lower().endswith(ext) for ext in video_extensions):
                             file_path = os.path.join(root, file)
                             # 标准化路径格式
-                            normalized_path = os.path.normpath(os.path.abspath(file_path)).replace('\\', '/')
+                            normalized_path = self.normalizePath(file_path)
                             
                             # 防止重复添加
                             if normalized_path not in normalized_existing_paths:
@@ -1485,6 +1807,7 @@ class BatchProcessDialog(QDialog):
                                 item = QListWidgetItem(file)
                                 item.setData(Qt.UserRole, file_path)
                                 item.setToolTip(file_path)
+                                self.refreshFileItemSubtitleStatus(item)
                                 self.file_list_widget.addItem(item)
                                 added_count += 1
                             else:
@@ -1505,6 +1828,109 @@ class BatchProcessDialog(QDialog):
             except:
                 pass
     
+    def attachExternalSubtitle(self):
+        """关联外部字幕文件"""
+        selected_items = self.file_list_widget.selectedItems()
+        if not selected_items:
+            QMessageBox.information(self, "提示", "请选择需要关联字幕的文件")
+            return
+
+        subtitle_path, _ = QFileDialog.getOpenFileName(
+            self, "选择字幕文件", "",
+            "字幕文件 (*.srt *.ass *.vtt);;所有文件 (*)"
+        )
+        if not subtitle_path:
+            return
+
+        normalized_subtitle = self.normalizePath(subtitle_path)
+        attached_files = []
+        for item in selected_items:
+            file_path = item.data(Qt.UserRole)
+            if not file_path:
+                continue
+            norm_video = self.normalizePath(file_path)
+            self.manual_subtitles[norm_video] = normalized_subtitle
+            self.refreshFileItemSubtitleStatus(item)
+            attached_files.append(os.path.basename(file_path))
+
+        if attached_files:
+            # 读取并显示字幕内容
+            try:
+                with open(subtitle_path, 'r', encoding='utf-8') as f:
+                    content = f.read()
+                
+                # 为每个关联的文件保存字幕内容
+                for item in selected_items:
+                    file_path = item.data(Qt.UserRole)
+                    if file_path:
+                        self.updateSubtitleData(file_path, 'original', content)
+                
+                self.addLog(f"已为 {len(attached_files)} 个文件关联字幕: {os.path.basename(subtitle_path)}")
+                
+                # 显示提示
+                message = (
+                    f"🎉 成功关联 {len(attached_files)} 个文件\n\n"
+                    f"📝 字幕内容已加载到下方字幕展示区\n"
+                    f"✅ 处理时将跳过语音识别，直接使用此字幕\n"
+                    f"🚀 您仍然可以在审核阶段编辑字幕"
+                )
+                QMessageBox.information(self, "成功", message)
+                
+            except Exception as e:
+                print(f"读取字幕内容失败: {e}")
+                self.addLog(f"已为 {len(attached_files)} 个文件关联字幕: {os.path.basename(subtitle_path)}")
+        else:
+            QMessageBox.warning(self, "提示", "未关联任何文件的字幕")
+
+        self.updateSubtitleFileList()
+
+    def detachExternalSubtitle(self):
+        """移除外部字幕关联"""
+        selected_items = self.file_list_widget.selectedItems()
+        if not selected_items:
+            QMessageBox.information(self, "提示", "请选择需要移除字幕的文件")
+            return
+
+        removed = 0
+        for item in selected_items:
+            file_path = item.data(Qt.UserRole)
+            if not file_path:
+                continue
+            norm_video = self.normalizePath(file_path)
+            if norm_video in self.manual_subtitles:
+                self.manual_subtitles.pop(norm_video, None)
+                self.refreshFileItemSubtitleStatus(item)
+                removed += 1
+
+        if removed:
+            self.addLog(f"已移除 {removed} 个文件的外部字幕关联")
+        else:
+            QMessageBox.information(self, "提示", "所选文件没有外部字幕关联")
+
+        self.updateSubtitleFileList()
+
+    def normalizePath(self, path):
+        try:
+            return os.path.normpath(os.path.abspath(path)).replace('\\', '/')
+        except Exception:
+            return path
+
+    def refreshFileItemSubtitleStatus(self, item):
+        if not item:
+            return
+        file_path = item.data(Qt.UserRole)
+        if not file_path:
+            return
+        display_name = os.path.basename(file_path)
+        normalized = self.normalizePath(file_path)
+        subtitle_path = self.manual_subtitles.get(normalized)
+        if subtitle_path:
+            display_name += " [自带字幕]"
+            item.setToolTip(f"{file_path}\n字幕: {subtitle_path}")
+        else:
+            item.setToolTip(file_path)
+        item.setText(display_name)
+
     def removeSelected(self):
         """移除选中的文件"""
         selected_items = self.file_list_widget.selectedItems()
@@ -1538,64 +1964,122 @@ class BatchProcessDialog(QDialog):
         self.updateSubtitleFileList()  # 更新字幕文件列表
     
     def showSubtitlePreview(self):
+        """更新字幕样式预览区域"""
         try:
             from PyQt5.QtGui import QPainter, QColor, QFont, QPixmap
-            from PyQt5.QtWidgets import QDialog, QLabel, QVBoxLayout
+            if not hasattr(self, 'subtitle_preview_label') or self.subtitle_preview_label is None:
+                return
 
-            w, h = 640, 360
-            pix = QPixmap(w, h)
+            label = self.subtitle_preview_label
+            base_width = max(label.width(), 360)
+            base_height = max(label.height(), 180)
+            pix = QPixmap(base_width, base_height)
             pix.fill(QColor('#202020'))
+
             painter = QPainter(pix)
+            painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+
+            # 根据双语字幕选项决定示例文本
+            if hasattr(self, 'bilingual_checkbox') and self.bilingual_checkbox.isChecked():
+                text = "示例字幕 • Sample Subtitle"
+            else:
+                text = "示例字幕"
             family = self.subtitle_font_combo.currentFont().family() if hasattr(self, 'subtitle_font_combo') else 'Sans'
             size = self.subtitle_font_size.value() if hasattr(self, 'subtitle_font_size') else 20
-            font = QFont(family, size)
-            painter.setFont(font)
-            fg = QColor(self.subtitle_font_color_btn.property('pickedColor') or '#FFFFFF') if hasattr(self, 'subtitle_font_color_btn') else QColor('#FFFFFF')
-            outline = QColor(self.subtitle_outline_color_btn.property('pickedColor') or '#000000') if hasattr(self, 'subtitle_outline_color_btn') else QColor('#000000')
-            text = "字幕预览 (Sample Preview)"
-            pos = self.subtitle_position_combo.currentText() if hasattr(self, 'subtitle_position_combo') else '底部居中'
+            painter.setFont(QFont(family, size))
+
             metrics = painter.fontMetrics()
-            tw = metrics.width(text)
-            th = metrics.ascent()
+            text_width = metrics.horizontalAdvance(text) if hasattr(metrics, 'horizontalAdvance') else metrics.width(text)
+            text_height = metrics.ascent()
 
-            def xy(position: str):
-                if position == '顶部居中':
-                    return ( (w - tw)//2, 10 + th)
-                if position == '中部居中':
-                    return ( (w - tw)//2, h//2 )
-                if position == '左下':
-                    return ( 10, h - 30 )
-                if position == '右下':
-                    return ( w - tw - 10, h - 30 )
-                if position == '左上':
-                    return ( 10, 10 + th )
-                if position == '右上':
-                    return ( w - tw - 10, 10 + th )
-                if position == '左中':
-                    return ( 10, h//2 )
-                if position == '右中':
-                    return ( w - tw - 10, h//2 )
-                return ( (w - tw)//2, h - 30 )
+            margin_x = 24
+            margin_y = 24
 
-            x, y = xy(pos)
-            painter.setPen(outline)
-            for dx in (-1, 1):
-                for dy in (-1, 1):
-                    painter.drawText(x+dx, y+dy, text)
-            painter.setPen(fg)
+            font_color = self.subtitle_font_color_btn.property('pickedColor') if hasattr(self, 'subtitle_font_color_btn') else '#FFFFFF'
+            outline_color = self.subtitle_outline_color_btn.property('pickedColor') if hasattr(self, 'subtitle_outline_color_btn') else '#000000'
+            outline_width = int(self.subtitle_outline_width.value()) if hasattr(self, 'subtitle_outline_width') else 1
+            position = self.subtitle_position_combo.currentText() if hasattr(self, 'subtitle_position_combo') else '底部居中'
+
+            def compute_xy(pos):
+                if pos == '顶部居中':
+                    return ((base_width - text_width) // 2, margin_y + text_height)
+                if pos == '中部居中':
+                    return ((base_width - text_width) // 2, base_height // 2)
+                if pos == '左下':
+                    return (margin_x, base_height - margin_y)
+                if pos == '右下':
+                    return (base_width - text_width - margin_x, base_height - margin_y)
+                if pos == '左上':
+                    return (margin_x, margin_y + text_height)
+                if pos == '右上':
+                    return (base_width - text_width - margin_x, margin_y + text_height)
+                if pos == '左中':
+                    return (margin_x, base_height // 2)
+                if pos == '右中':
+                    return (base_width - text_width - margin_x, base_height // 2)
+                return ((base_width - text_width) // 2, base_height - margin_y)
+
+            x, y = compute_xy(position)
+
+            outline_width = max(0, outline_width)
+            if outline_width:
+                painter.setPen(QColor(outline_color or '#000000'))
+                for dx in range(-outline_width, outline_width + 1):
+                    for dy in range(-outline_width, outline_width + 1):
+                        if dx == 0 and dy == 0:
+                            continue
+                        painter.drawText(x + dx, y + dy, text)
+
+            painter.setPen(QColor(font_color or '#FFFFFF'))
             painter.drawText(x, y, text)
             painter.end()
 
-            dlg = QDialog(self)
-            dlg.setWindowTitle('字幕预览')
-            v = QVBoxLayout(dlg)
-            lab = QLabel()
-            lab.setPixmap(pix)
-            v.addWidget(lab)
-            dlg.resize(w, h)
-            dlg.exec_()
+            target_size = label.size()
+            if not target_size.isEmpty():
+                pix = pix.scaled(target_size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+            label.setPixmap(pix)
+            label.setText("")
+
         except Exception as e:
-            print(f"预览失败: {e}")
+            print(f"字幕预览更新失败: {e}")
+
+    def _onSubtitleStyleChanged(self):
+        """字幕样式或位置调整时刷新预览并保存配置"""
+        self.showSubtitlePreview()
+        self.onConfigChanged()
+
+    def _createSubtitleColorSwatch(self, default_color):
+        button = QPushButton()
+        button.setObjectName('batchSubtitleColorSwatch')
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFixedSize(40, 22)
+        button.setFocusPolicy(Qt.NoFocus)
+        self._applySubtitleColor(button, default_color)
+        button.clicked.connect(lambda _, btn=button: self._chooseSubtitleColor(btn))
+        return button
+
+    def _applySubtitleColor(self, button, color):
+        q_color = QColor(color).name()
+        button.setProperty('pickedColor', q_color)
+        button.setStyleSheet(self._subtitleColorButtonStyle(q_color))
+
+    def _subtitleColorButtonStyle(self, color):
+        return (
+            "QPushButton#batchSubtitleColorSwatch {"
+            f" background-color: {color};"
+            " border: 1px solid #5a5a5a;"
+            " border-radius: 4px;"
+            "}"
+            "QPushButton#batchSubtitleColorSwatch:hover { border-color: #8a8a8a; }"
+        )
+
+    def _chooseSubtitleColor(self, button):
+        current = QColor(button.property('pickedColor') or '#FFFFFF')
+        color = QColorDialog.getColor(current, self, "选择颜色")
+        if color.isValid():
+            self._applySubtitleColor(button, color.name())
+            self._onSubtitleStyleChanged()
 
     def clearList(self):
         """清空文件列表"""
@@ -1757,7 +2241,8 @@ class BatchProcessDialog(QDialog):
                 self.output_dir, 
                 file_configs,
                 global_config,
-                concurrent_count
+                concurrent_count,
+                self.manual_subtitles  # 传递手动关联的字幕
             )
             
             # 连接信号和槽
@@ -2570,15 +3055,27 @@ class BatchProcessDialog(QDialog):
         
         # 查找对应的文件路径
         file_path = None
+        file_item = None
         for i in range(self.file_list_widget.count()):
             item = self.file_list_widget.item(i)
             if os.path.basename(item.data(Qt.UserRole)) == current_file:
                 file_path = item.data(Qt.UserRole)
+                file_item = item
                 break
         
-        if file_path and file_path in self.subtitle_data:
+        if file_path:
             # 清空字幕数据
-            self.subtitle_data[file_path] = {'original': '', 'converted': ''}
+            if file_path in self.subtitle_data:
+                self.subtitle_data[file_path] = {'original': '', 'converted': ''}
+            
+            # 移除手动关联的字幕
+            normalized_path = self.normalizePath(file_path)
+            if normalized_path in self.manual_subtitles:
+                self.manual_subtitles.pop(normalized_path, None)
+                # 刷新文件项状态，移除[自带字幕]标记
+                if file_item:
+                    self.refreshFileItemSubtitleStatus(file_item)
+            
             # 清空显示
             self.original_subtitle_text.clear()
             self.converted_subtitle_text.clear()
@@ -2668,11 +3165,137 @@ class BatchProcessDialog(QDialog):
                 if subtitle_info.get('original') or subtitle_info.get('converted'):
                     self.export_subtitle_btn.setEnabled(True)
     
+    def previewVoice(self, voice_type):
+        """预览发音人语音"""
+        try:
+            # 获取当前配置的语音参数
+            if voice_type == 'cn':
+                voice_type_name = self.voice_combo_cn.currentText().split(' (')[0]
+                sample_text = "这是一个中文语音试听样本。"
+            else:
+                voice_type_name = self.voice_combo_en.currentText().split(' (')[0]
+                sample_text = "This is an English voice preview sample."
+
+            # 获取当前语音参数
+            speed = self.speed_slider.value()
+            volume = self.volume_slider.value()
+            quality = self.quality_combo.currentText()
+
+            # 创建预览工作线程
+            self.voice_preview_worker = VoicePreviewWorker(
+                sample_text, voice_type_name, speed, volume, quality
+            )
+
+            # 连接信号
+            self.voice_preview_worker.completed.connect(self.onVoicePreviewCompleted)
+            self.voice_preview_worker.failed.connect(self.onVoicePreviewFailed)
+
+            # 更新按钮状态
+            if voice_type == 'cn':
+                self.voice_preview_cn_btn.setEnabled(False)
+                self.voice_preview_cn_btn.setText("生成中...")
+            else:
+                self.voice_preview_en_btn.setEnabled(False)
+                self.voice_preview_en_btn.setText("生成中...")
+
+            # 启动预览生成
+            self.voice_preview_worker.start()
+
+        except Exception as e:
+            QMessageBox.warning(self, "试听失败", f"语音试听生成失败: {str(e)}")
+            self.resetPreviewButtons()
+
+    def onVoicePreviewCompleted(self, audio_path):
+        """语音预览生成完成"""
+        try:
+            if QT_MULTIMEDIA_AVAILABLE and self.voice_preview_effect:
+                # 使用Qt多媒体播放器
+                self.voice_preview_effect.setSource(QUrl.fromLocalFile(audio_path))
+                self.voice_preview_effect.play()
+            else:
+                # 使用系统默认播放器
+                self.playAudioWithSystemPlayer(audio_path)
+
+            # 清理临时文件
+            if os.path.exists(audio_path):
+                # 延迟删除，让音频播放完成
+                QTimer.singleShot(5000, lambda: self.cleanupPreviewAudio(audio_path))
+
+        except Exception as e:
+            print(f"播放试听音频失败: {e}")
+        finally:
+            self.resetPreviewButtons()
+
+    def playAudioWithSystemPlayer(self, audio_path):
+        """使用系统默认播放器播放音频"""
+        try:
+            import platform
+            import subprocess
+
+            if platform.system() == 'Windows':
+                # Windows: 使用系统默认程序打开音频文件
+                os.startfile(audio_path)
+            elif platform.system() == 'Darwin':  # macOS
+                subprocess.run(['open', audio_path], check=True)
+            else:  # Linux
+                subprocess.run(['xdg-open', audio_path], check=True)
+
+            print(f"✅ 使用系统播放器播放音频: {audio_path}")
+        except Exception as e:
+            print(f"❌ 使用系统播放器播放音频失败: {e}")
+            QMessageBox.warning(self, "播放失败", f"无法播放音频文件: {audio_path}\n\n错误: {str(e)}")
+
+    def onVoicePreviewFailed(self, error_msg):
+        """语音预览生成失败"""
+        QMessageBox.warning(self, "试听失败", f"语音试听生成失败: {error_msg}")
+        self.resetPreviewButtons()
+
+    def resetPreviewButtons(self):
+        """重置预览按钮状态"""
+        try:
+            self.voice_preview_cn_btn.setEnabled(True)
+            self.voice_preview_cn_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+            self.voice_preview_en_btn.setEnabled(True)
+            self.voice_preview_en_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        except:
+            pass
+
+    def cleanupPreviewAudio(self, audio_path):
+        """清理预览音频文件"""
+        try:
+            if os.path.exists(audio_path):
+                os.remove(audio_path)
+        except Exception as e:
+            print(f"清理预览音频失败: {e}")
+
+    def clearVoiceCache(self):
+        """清理所有语音试听缓存"""
+        try:
+            cache_pattern = os.path.join(tempfile.gettempdir(), "voice_cache_*.wav")
+            import glob
+            cache_files = glob.glob(cache_pattern)
+
+            cleared_count = 0
+            for cache_file in cache_files:
+                try:
+                    os.remove(cache_file)
+                    cleared_count += 1
+                except Exception as e:
+                    print(f"清理缓存文件失败 {cache_file}: {e}")
+
+            if cleared_count > 0:
+                QMessageBox.information(self, "缓存清理完成", f"已清理 {cleared_count} 个语音试听缓存文件")
+            else:
+                QMessageBox.information(self, "缓存清理", "没有找到需要清理的缓存文件")
+
+        except Exception as e:
+            QMessageBox.warning(self, "缓存清理失败", f"清理缓存时出错: {str(e)}")
+
     def updateSubtitleFileList(self):
         """更新字幕文件选择列表"""
         current_selection = self.subtitle_file_combo.currentText()
         self.subtitle_file_combo.clear()
-        
+
         if self.file_list_widget.count() == 0:
             self.subtitle_file_combo.addItem("请先添加文件...")
         else:
@@ -2681,12 +3304,146 @@ class BatchProcessDialog(QDialog):
                 item = self.file_list_widget.item(i)
                 file_name = os.path.basename(item.data(Qt.UserRole))
                 self.subtitle_file_combo.addItem(file_name)
-            
+
             # 尝试恢复之前的选择
             if current_selection and current_selection != "请先添加文件...":
                 index = self.subtitle_file_combo.findText(current_selection)
                 if index >= 0:
                     self.subtitle_file_combo.setCurrentIndex(index)
+
+    # ============ 优化1: 详细进度显示方法 ============
+    def updateFileProgress(self, file_name, stage, step, total_steps, status):
+        """
+        更新文件级别的详细进度
+        file_name: 当前处理的文件名
+        stage: 处理阶段（如"语音识别"）
+        step: 当前步骤数
+        total_steps: 总步骤数
+        status: 状态描述
+        """
+        icon = STAGE_ICONS.get(stage, "📄")
+        progress_text = f"{icon} {file_name} [{step}/{total_steps}] {status}"
+        self.detailed_progress_label.setText(progress_text)
+    
+    def recordFailedFile(self, file_name, reason, step="未知"):
+        """
+        记录失败的文件信息
+        file_name: 失败的文件名
+        reason: 失败原因
+        step: 失败所在的步骤
+        """
+        self.failed_files.append({
+            'file': file_name,
+            'reason': reason,
+            'step': step
+        })
+        # 在日志中高亮显示失败信息
+        self.log_text.append(f"<b style='color:red;'>❌ {file_name} 失败</b>: {reason} (步骤: {step})<br/>")
+    
+    def showFailedSummary(self):
+        """处理完成后显示失败文件摘要"""
+        if self.failed_files:
+            summary = f"\n{'='*50}\n"
+            summary += f"失败文件摘要 ({len(self.failed_files)}个):\n"
+            summary += f"{'='*50}\n"
+            for idx, fail in enumerate(self.failed_files, 1):
+                summary += f"{idx}. {fail['file']}\n"
+                summary += f"   原因: {fail['reason']}\n"
+                summary += f"   失败步骤: {fail['step']}\n"
+                summary += "-" * 50 + "\n"
+            summary += f"{'='*50}\n"
+            self.log_text.append(f"<pre style='color:red;'>{summary}</pre>")
+    
+    # ============ 优化2: 准确进度计算方法 ============
+    def calculateProgress(self, current_step, sub_progress=0):
+        """
+        根据步骤权重计算真实进度
+        current_step: 当前步骤名称（如"语音识别"）
+        sub_progress: 当前步骤内的子进度（0-100）
+        return: 计算后的总进度（0-100）
+        """
+        # 定义步骤顺序
+        step_order = ["提取音频", "语音识别", "翻译", "语音合成", "字幕嵌入"]
+        
+        # 计算已完成步骤的权重总和
+        completed_weight = 0
+        for step in step_order:
+            if step == current_step:
+                break
+            completed_weight += STEP_WEIGHTS.get(step, 0)
+        
+        # 当前步骤的权重贡献
+        current_weight = STEP_WEIGHTS.get(current_step, 0) * (sub_progress / 100.0)
+        
+        return int(completed_weight + current_weight)
+    
+    def estimateRemainingTime(self):
+        """
+        预估剩余时间
+        return: 格式化的时间字符串（如"预计剩余: 3分25秒"）
+        """
+        if not self.start_time or self.completed_count == 0:
+            return ""
+        
+        elapsed = time.time() - self.start_time
+        total = len(self.file_list)
+        
+        if self.completed_count > 0 and self.completed_count < total:
+            # 计算平均每个文件的处理时间
+            avg_time = elapsed / self.completed_count
+            # 计算剩余文件需要的时间
+            remaining = (total - self.completed_count) * avg_time
+            minutes = int(remaining // 60)
+            seconds = int(remaining % 60)
+            return f"⏱️ 预计剩余: {minutes}分{seconds}秒"
+        
+        return ""
+    
+    # ============ 优化7: 处理速度显示和心跳控制 ============
+    def showProcessingSpeed(self):
+        """显示处理速度和进度统计"""
+        if self.completed_count > 0 and self.start_time:
+            elapsed = time.time() - self.start_time
+            total = len(self.file_list)
+            
+            # 计算平均处理时间
+            avg_time = elapsed / self.completed_count
+            
+            # 格式化速度信息
+            speed_text = f"📊 速度: {avg_time/60:.1f}分钟/个 | 已完成 {self.completed_count}/{total}"
+            
+            # 更新到详细进度标签
+            current_detail = self.detailed_progress_label.text()
+            # 如果当前详细进度不包含速度信息，则添加
+            if "📊" not in current_detail:
+                self.detailed_progress_label.setText(f"{current_detail}\n{speed_text}")
+    
+    def startHeartbeat(self):
+        """启动心跳动画"""
+        if self.heartbeat_worker is None or not self.heartbeat_worker.isRunning():
+            self.heartbeat_worker = HeartbeatWorker()
+            # 连接心跳信号到状态标签
+            self.heartbeat_worker.tick.connect(self.updateHeartbeat)
+            self.heartbeat_worker.start()
+            print("💓 心跳动画已启动")
+    
+    def stopHeartbeat(self):
+        """停止心跳动画"""
+        if self.heartbeat_worker and self.heartbeat_worker.isRunning():
+            self.heartbeat_worker.stop()
+            self.heartbeat_worker.wait()
+            self.heartbeat_worker = None
+            print("💓 心跳动画已停止")
+    
+    def updateHeartbeat(self, message):
+        """更新心跳动画到状态标签"""
+        # 更新状态标签显示心跳动画
+        current_status = self.status_label.text()
+        # 如果当前状态不包含"等待"或"完成"，则添加心跳动画
+        if "等待" not in current_status and "完成" not in current_status and "失败" not in current_status:
+            base_status = current_status.split("...")[0] if "..." in current_status else current_status
+            self.status_label.setText(f"{base_status}{message}")
+
 
 def show_batch_dialog(parent=None):
     """显示批量处理对话框"""
@@ -2712,7 +3469,13 @@ def show_batch_dialog(parent=None):
     dialog.exec_()
 
 if __name__ == "__main__":
+    import sys
     app = QApplication(sys.argv)
+
+    # 设置应用信息
+    app.setApplicationName("批量视频处理工具")
+    app.setApplicationVersion("1.0")
+
     dialog = BatchProcessDialog()
     dialog.show()
     sys.exit(app.exec_())
