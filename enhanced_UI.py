@@ -160,6 +160,84 @@ class SubtitlePathManager:
                 return {'exists': False, 'path': file_path}
         except Exception as e:
             return {'exists': False, 'error': str(e), 'path': file_path}
+    
+    def cleanup_intermediate_files(self, conversion_suffix, keep_final_video=True, keep_final_srt=True):
+        """
+        清理中间文件，只保留最终的MP4和SRT
+        
+        Args:
+            conversion_suffix: 转换后缀，如 'en_to_cn'
+            keep_final_video: 是否保留最终视频 (默认True)
+            keep_final_srt: 是否保留最终字幕 (默认True)
+        
+        删除的文件:
+            - {prefix}_extractedAudio.wav (提取的音频)
+            - {prefix}_videoWithoutAudio.mp4 (无声视频)
+            - {prefix}_subtitle.srt (原始字幕，如果有翻译字幕)
+            - {prefix}_{conversion_suffix}_{conversion_suffix}_bilingual.srt (重复后缀的双语字幕)
+        
+        保留的文件:
+            - {prefix}_{conversion_suffix}.mp4 (最终视频)
+            - {prefix}_subtitle_{conversion_suffix}.srt (最终字幕)
+        """
+        import os
+        
+        cleaned_count = 0
+        failed_files = []
+        
+        # 需要删除的中间文件列表（使用相对路径构建）
+        files_to_delete = [
+            f'{self.file_prefix}_extractedAudio.wav',           # 提取的音频
+            f'{self.file_prefix}_videoWithoutAudio.mp4',        # 无声视频
+        ]
+        
+        # 如果有翻译字幕，删除原始字幕（因为最终字幕已包含翻译）
+        if conversion_suffix:
+            # 删除双语字幕文件（带重复后缀的）
+            files_to_delete.append(f'{self.file_prefix}_{conversion_suffix}_{conversion_suffix}_bilingual.srt')
+            
+            # 可选：保留或删除原始字幕
+            # files_to_delete.append(f'{self.file_prefix}_subtitle.srt')
+        
+        print(f"🧹 开始清理中间文件...")
+        print(f"   基础路径: {self.base_path}")
+        print(f"   文件前缀: {self.file_prefix}")
+        
+        for filename in files_to_delete:
+            file_path = os.path.join(self.base_path, filename)
+            try:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                    cleaned_count += 1
+                    print(f"   ✅ 已删除: {filename}")
+                else:
+                    print(f"   ⏭️ 跳过(不存在): {filename}")
+            except Exception as e:
+                failed_files.append((filename, str(e)))
+                print(f"   ❌ 删除失败: {filename} - {e}")
+        
+        # 报告保留的最终文件
+        if keep_final_video and conversion_suffix:
+            final_video = f'{self.file_prefix}_{conversion_suffix}.mp4'
+            final_video_path = os.path.join(self.base_path, final_video)
+            if os.path.exists(final_video_path):
+                print(f"   📁 保留最终视频: {final_video}")
+        
+        if keep_final_srt and conversion_suffix:
+            final_srt = f'{self.file_prefix}_subtitle_{conversion_suffix}.srt'
+            final_srt_path = os.path.join(self.base_path, final_srt)
+            if os.path.exists(final_srt_path):
+                print(f"   📁 保留最终字幕: {final_srt}")
+        
+        print(f"🧹 中间文件清理完成，共删除 {cleaned_count} 个文件")
+        
+        if failed_files:
+            print(f"⚠️ 有 {len(failed_files)} 个文件删除失败")
+        
+        return {
+            'cleaned_count': cleaned_count,
+            'failed_files': failed_files
+        }
 
 # --- 增强的文件操作工具类 ---
 class FileOperationHelper:
@@ -1303,6 +1381,7 @@ class ProcessThread(QThread):
     progress = pyqtSignal(int, str) # NEW: 进度信号同时传递文本
     finished = pyqtSignal(bool, str)
     subtitle_ready = pyqtSignal(str, str)  # 新增：字幕准备信号(字幕内容, 类型)
+    review_required = pyqtSignal()  # 新增：请求用户审核字幕信号
     paused = pyqtSignal()  # 新增：暂停信号
     resumed = pyqtSignal()  # 新增：恢复信号
     
@@ -1316,6 +1395,7 @@ class ProcessThread(QThread):
         self._is_running = True
         self._is_paused = False
         self._should_stop = False
+        self._waiting_for_review = False  # 等待用户审核字幕
         
         # 初始化路径管理器和文件操作助手 - 传递视频文件名以生成唯一前缀
         self.path_manager = SubtitlePathManager(save_path, video_path)
@@ -1433,6 +1513,13 @@ class ProcessThread(QThread):
         
         return "chinese"
 
+    def continue_after_review(self, edited_content=None):
+        """用户确认字幕后继续执行"""
+        if edited_content:
+            self.voice_params['edited_subtitle_content'] = edited_content
+        self._waiting_for_review = False
+        print("▶️ 用户确认字幕，继续处理...")
+
     def run(self):
         try:
             # 确保输出目录存在
@@ -1441,17 +1528,17 @@ class ProcessThread(QThread):
             
             # --- 步骤 1: 提取音频 ---
             if not self._check_pause_state(): return
-            self.progress.emit(10, "正在提取音频...")
+            self.progress.emit(5, "正在提取音频...")
             
             # 使用路径管理器获取音频文件路径 - 传递自定义文件名
             expected_audio_path = self.path_manager.get_audio_path()
-            self.progress.emit(12, "正在解码视频...")
+            self.progress.emit(8, "正在解码视频...")
             wav_path = generateWav.run(
                 self.video_path, 
                 self.save_path,
                 self.path_manager.get_extracted_audio_filename()
             )
-            self.progress.emit(18, "音频提取完成...")
+            self.progress.emit(12, "音频提取完成...")
             
             # 验证音频文件是否成功生成
             audio_info = self.path_manager.get_file_info(wav_path)
@@ -1462,16 +1549,16 @@ class ProcessThread(QThread):
             
             # --- 步骤 2: 生成无声视频 ---
             if not self._check_pause_state(): return
-            self.progress.emit(20, "正在生成无声视频...")
+            self.progress.emit(15, "正在生成无声视频...")
             
             expected_video_path = self.path_manager.get_video_without_audio_path()
-            self.progress.emit(22, "处理视频轨道...")
+            self.progress.emit(18, "处理视频轨道...")
             video_without_sound = addNewSound.del_audio(
                 self.video_path, 
                 self.save_path,
                 self.path_manager.get_silent_video_filename()
             )
-            self.progress.emit(28, "无声视频生成完成...")
+            self.progress.emit(22, "无声视频生成完成...")
             
             # 验证无声视频文件
             video_info = self.path_manager.get_file_info(video_without_sound)
@@ -1486,58 +1573,74 @@ class ProcessThread(QThread):
             # 检查是否有外部上传的字幕
             external_subtitle = self.voice_params.get('external_subtitle_path')
             if external_subtitle and os.path.exists(external_subtitle):
-                self.progress.emit(35, "检测到外部字幕...")
-                self.progress.emit(40, "正在加载外部字幕...")
+                self.progress.emit(25, "检测到外部字幕...")
+                self.progress.emit(28, "正在加载外部字幕...")
                 
                 # 复制外部字幕到目标位置
                 target_subtitle_path = self.path_manager.get_original_subtitle_filename()
                 import shutil
                 try:
                     shutil.copy2(external_subtitle, os.path.join(self.save_path, target_subtitle_path))
-                    self.progress.emit(48, "外部字幕加载完成...")
+                    self.progress.emit(35, "外部字幕加载完成...")
                     print(f"已使用外部字幕: {external_subtitle}")
                 except Exception as e:
                     print(f"复制外部字幕失败: {e}")
                     # 如果复制失败，回退到语音识别
-                    self.progress.emit(35, "加载失败，开始语音识别...")
-                    self.progress.emit(38, "连接语音识别服务...")
+                    self.progress.emit(25, "加载失败，开始语音识别...")
+                    self.progress.emit(28, "连接语音识别服务...")
                     video_to_txt.run(
                         wav_path, 
                         self.save_path,
                         self.path_manager.get_original_subtitle_filename()
                     )
-                    self.progress.emit(48, "语音识别完成...")
+                    self.progress.emit(35, "语音识别完成...")
             else:
                 # 正常进行语音识别
-                self.progress.emit(35, "正在识别语音...")
-                self.progress.emit(38, "连接语音识别服务...")
+                self.progress.emit(25, "正在识别语音...")
+                self.progress.emit(28, "连接语音识别服务...")
                 video_to_txt.run(
                     wav_path, 
                     self.save_path,
                     self.path_manager.get_original_subtitle_filename()
                 )
-                self.progress.emit(48, "语音识别完成...")
+                self.progress.emit(35, "语音识别完成...")
             
             # 读取原始字幕
             subtitle_file = self.path_manager.get_original_subtitle_path()
             original_text, _ = self.file_helper.read_subtitle_file(subtitle_file)
             self.subtitle_ready.emit(original_text, "original")
             
-            # 等待用户编辑字幕（如果需要）
-            # 注：在主界面中，用户可以在字幕预览区直接编辑
-            # 这里设置一个短暂延迟，给用户时间查看和编辑
-            if self.voice_params.get('enable_subtitle_review', False):
-                # 发送审核请求信号，等待用户编辑
-                # 这里需要主界面的反馈，暂时不实现阻塞
-                pass
+            # ========== 字幕审核暂停点 ==========
+            # 发送审核请求信号，等待用户编辑后再继续
+            self.progress.emit(40, "⏸️ 请检查字幕，编辑无误后点击\"继续\"...")
+            self._waiting_for_review = True
+            self.review_required.emit()
+            
+            # 阻塞等待用户确认 (主线程会调用 continue_after_review() 来解除等待)
+            while self._waiting_for_review and self._is_running and not self._should_stop:
+                import time
+                time.sleep(0.1)  # 100ms 轮询
+            
+            if not self._is_running or self._should_stop:
+                return  # 用户取消
+            
+            # 重新读取可能被编辑过的字幕文件
+            edited_content = self.voice_params.get('edited_subtitle_content')
+            if edited_content:
+                # 用户在UI上编辑了字幕，保存到文件
+                self.file_helper.write_subtitle_file(subtitle_file, edited_content)
+                original_text = edited_content
+                print("✅ 已使用用户编辑的字幕内容")
+            
+            self.progress.emit(45, "字幕确认完成，继续处理...")
             
             # 智能转换逻辑
             actual_conversion_type = self.conversion_type
             if self.conversion_type == "智能转换":
                 if not self._is_running: return
-                self.progress.emit(50, "正在分析语言...")
+                self.progress.emit(47, "正在分析语言...")
                 detected_lang = self.detectLanguage(original_text)
-                self.progress.emit(52, "语言分析完成...")
+                self.progress.emit(48, "语言分析完成...")
                 
                 if detected_lang == "chinese":
                     actual_conversion_type = "中文转英文"
@@ -1561,7 +1664,7 @@ class ProcessThread(QThread):
             
             # --- 步骤 4: 合成新语音 ---
             if not self._is_running: return
-            self.progress.emit(60, f"正在进行{actual_conversion_type}...")
+            self.progress.emit(50, f"正在进行{actual_conversion_type}...")
             
             # 生成输出路径
             base_name = os.path.basename(self.video_path)
@@ -1594,9 +1697,14 @@ class ProcessThread(QThread):
                 print(f"⚠️ 获取缓存设置失败: {e}")
                 synthesis.set_cache_enabled(True)  # 默认启用
             
-            def progress_callback(progress, message):
+            # ===== 优化：进度映射函数 =====
+            # 语音合成内部使用 0-100%，需要映射到整体进度的 55%-92%
+            def progress_callback(internal_progress, message):
                 if self._is_running:
-                    self.progress.emit(progress, message)
+                    # 将内部 0-100% 映射到 55%-92%
+                    # 内部0% -> 55%, 内部100% -> 92%
+                    mapped_progress = 55 + int(internal_progress * 0.37)
+                    self.progress.emit(mapped_progress, message)
             
             generated_video_path = synthesis.process_video(
                 video_without_sound, subtitle_file, final_video_path,
@@ -1621,7 +1729,7 @@ class ProcessThread(QThread):
             
             # 步骤5: 处理字幕
             if not self._is_running: return
-            self.progress.emit(80, "处理字幕...")
+            self.progress.emit(93, "处理字幕...")
             
             # 检查是否有编辑后的字幕内容
             edited_subtitle = self.voice_params.get('edited_subtitle_content')
@@ -1645,7 +1753,7 @@ class ProcessThread(QThread):
             
             # 步骤6: 嵌入字幕
             if not self._is_running: return
-            self.progress.emit(90, "嵌入字幕到视频...")
+            self.progress.emit(95, "嵌入字幕到视频...")
             
             if converted_subtitle_file and os.path.exists(converted_subtitle_file):
                 # 从语音参数中获取字幕模式和双语选项
@@ -1898,12 +2006,14 @@ class ProcessThread(QThread):
                     if result['bilingual_subtitle_file']:
                         print(f"📋 双语字幕文件已保存: {result['bilingual_subtitle_file']}")
                         
-                    # 复制一份带后缀的视频版本作为备份
-                    import shutil
-                    shutil.copy2(output_file, bilingual_backup)
-                    print(f"📋 双语字幕视频备份已保存: {bilingual_backup}")
+                    # 复制一份带后缀的视频版本作为备份 (注释掉以满足减少文件清理的要求)
+                    if False: 
+                        import shutil
+                        shutil.copy2(output_file, bilingual_backup)
+                        print(f"📋 双语字幕视频备份已保存: {bilingual_backup}")
+
                 except Exception as e:
-                    print(f"⚠️ 双语字幕备份处理失败: {e}")
+                    print(f"⚠️ 双语字幕后续处理失败: {e}")
                 return True
             else:
                 error_msg = result.get('error', '未知错误')
@@ -2806,8 +2916,21 @@ class EnhancedMainWindow(QMainWindow):
         font_label = QLabel("字幕字体:")
         font_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.subtitle_font_combo = QFontComboBox()
+        # 只显示可缩放字体，排除位图字体（如 Terminal, System 等）
+        self.subtitle_font_combo.setFontFilters(QFontComboBox.ScalableFonts)
         self.subtitle_font_combo.setMinimumWidth(200)
         self.subtitle_font_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        # 设置默认字体为微软雅黑（中文支持）
+        default_font = QFont("Microsoft YaHei")
+        if QFontInfo(default_font).family() == "Microsoft YaHei":
+            self.subtitle_font_combo.setCurrentFont(default_font)
+        else:
+            # 备选字体
+            for fallback in ["SimHei", "SimSun", "Arial"]:
+                fallback_font = QFont(fallback)
+                if QFontInfo(fallback_font).family() == fallback:
+                    self.subtitle_font_combo.setCurrentFont(fallback_font)
+                    break
 
         size_label = QLabel("字号:")
         size_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -2903,26 +3026,62 @@ class EnhancedMainWindow(QMainWindow):
                 self.subtitle_preview_label.setText("启用硬字幕后可实时预览字幕效果")
                 return
 
-            width = max(360, self.subtitle_preview_label.width())
-            height = max(160, self.subtitle_preview_label.height())
+            # 预览框尺寸
+            preview_width = max(400, self.subtitle_preview_label.width())
+            preview_height = max(180, self.subtitle_preview_label.height())
+            
+            # 获取当前视频分辨率（如果已加载视频）
+            video_width, video_height = self._getVideoResolution()
+            
             # 根据双语字幕选项决定示例文本
-            if hasattr(self, 'bilingual_checkbox') and self.bilingual_checkbox.isChecked():
-                text = "示例字幕 • Sample Subtitle"
-            else:
-                text = "示例字幕"
-            family = self.subtitle_font_combo.currentFont().family() if hasattr(self, 'subtitle_font_combo') else 'Sans'
-            size = self.subtitle_font_size.value() if hasattr(self, 'subtitle_font_size') else 20
+            is_bilingual = hasattr(self, 'bilingual_checkbox') and self.bilingual_checkbox.isChecked()
+            
+            family = self.subtitle_font_combo.currentFont().family() if hasattr(self, 'subtitle_font_combo') else 'Microsoft YaHei'
+            size = self.subtitle_font_size.value() if hasattr(self, 'subtitle_font_size') else 24
             font_color = self.subtitle_font_color_btn.property('pickedColor') if hasattr(self, 'subtitle_font_color_btn') else '#FFFFFF'
             outline_color = self.subtitle_outline_color_btn.property('pickedColor') if hasattr(self, 'subtitle_outline_color_btn') else '#000000'
-            outline_width = int(self.subtitle_outline_width.value()) if hasattr(self, 'subtitle_outline_width') else 1
+            outline_width = int(self.subtitle_outline_width.value()) if hasattr(self, 'subtitle_outline_width') else 2
             position = self.subtitle_position_combo.currentText() if hasattr(self, 'subtitle_position_combo') else '底部居中'
 
-            pixmap = self._renderSubtitlePreviewPixmap(width, height, text, family, size, font_color or '#FFFFFF', outline_color or '#000000', outline_width, position)
+            pixmap = self._renderSubtitlePreviewPixmap(
+                preview_width, preview_height, 
+                video_width, video_height,
+                family, size, 
+                font_color or '#FFFFFF', outline_color or '#000000', 
+                outline_width, position, is_bilingual
+            )
             if pixmap:
                 self.subtitle_preview_label.setPixmap(pixmap)
                 self.subtitle_preview_label.setText("")
         except Exception as e:
             print(f"更新字幕预览失败: {e}")
+            import traceback
+            traceback.print_exc()
+
+    def _getVideoResolution(self):
+        """获取当前视频分辨率，默认720p"""
+        default_width, default_height = 1280, 720
+        
+        if hasattr(self, 'video_path') and self.video_path and os.path.exists(self.video_path):
+            try:
+                import subprocess
+                from ffmpeg_config import FFPROBE_CMD
+                cmd = [
+                    FFPROBE_CMD, "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=width,height",
+                    "-of", "csv=s=x:p=0",
+                    self.video_path
+                ]
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                if result.returncode == 0:
+                    parts = result.stdout.strip().split('x')
+                    if len(parts) == 2:
+                        return int(parts[0]), int(parts[1])
+            except Exception as e:
+                print(f"获取视频分辨率失败: {e}")
+        
+        return default_width, default_height
 
     def showSubtitlePreview(self):
         try:
@@ -2940,63 +3099,147 @@ class EnhancedMainWindow(QMainWindow):
         except Exception as e:
             print(f"预览失败: {e}")
 
-    def _renderSubtitlePreviewPixmap(self, width, height, text, family, size, font_color, outline_color, outline_width, position):
+    def _renderSubtitlePreviewPixmap(self, preview_width, preview_height, video_width, video_height,
+                                      family, size, font_color, outline_color, outline_width, 
+                                      position, is_bilingual=False):
+        """
+        渲染字幕预览 - 简化版本，确保所有位置都能正确显示
+        
+        预览框高度约150px，使用固定边距确保文字完整显示
+        """
         try:
-            pixmap = QPixmap(width, height)
-            gradient = QLinearGradient(0, 0, 0, height)
-            gradient.setColorAt(0.0, QColor('#1e1e1e'))
-            gradient.setColorAt(1.0, QColor('#0f0f0f'))
+            # 调试输出
+            print(f"[字幕预览] 位置={position}, 双语={is_bilingual}, 预览尺寸={preview_width}x{preview_height}")
+            
+            pixmap = QPixmap(preview_width, preview_height)
+            gradient = QLinearGradient(0, 0, 0, preview_height)
+            gradient.setColorAt(0.0, QColor('#1a1a2e'))
+            gradient.setColorAt(1.0, QColor('#0f0f1a'))
             painter = QPainter(pixmap)
             painter.fillRect(pixmap.rect(), gradient)
             painter.setRenderHint(QPainter.Antialiasing)
-            font = QFont(family, size)
+            painter.setRenderHint(QPainter.TextAntialiasing)
+            
+            # ===== 字体大小计算 =====
+            # 预览中使用适中的字号，让用户能看到变化
+            scale_factor = preview_height / video_height
+            amplify = 2.5
+            display_font_size = max(12, int(size * scale_factor * amplify))
+            display_outline = max(1, int(outline_width * scale_factor * amplify)) if outline_width > 0 else 0
+            
+            font = QFont(family, display_font_size)
+            font.setStyleStrategy(QFont.PreferAntialias)
             painter.setFont(font)
             metrics = painter.fontMetrics()
-            text_width = metrics.horizontalAdvance(text)
-            ascent = metrics.ascent()
-            margin_x = 24
-            margin_y = 24
-            if position == '顶部居中':
-                x = max(margin_x, (width - text_width) // 2)
-                y = margin_y + ascent
-            elif position == '中部居中':
-                x = max(margin_x, (width - text_width) // 2)
-                y = height // 2 + ascent // 2
-            elif position == '左下':
-                x = margin_x
-                y = height - margin_y
-            elif position == '右下':
-                x = max(margin_x, width - text_width - margin_x)
-                y = height - margin_y
-            elif position == '左上':
-                x = margin_x
-                y = margin_y + ascent
-            elif position == '右上':
-                x = max(margin_x, width - text_width - margin_x)
-                y = margin_y + ascent
-            elif position == '左中':
-                x = margin_x
-                y = height // 2 + ascent // 2
-            elif position == '右中':
-                x = max(margin_x, width - text_width - margin_x)
-                y = height // 2 + ascent // 2
+            
+            # ===== 准备文本 =====
+            # 单语时只显示中文，双语时显示中文+英文两行
+            if is_bilingual:
+                line1 = "示例字幕"
+                line2 = "Sample Subtitle"
             else:
-                x = max(margin_x, (width - text_width) // 2)
-                y = height - margin_y
-            outline_width = max(0, outline_width)
-            if outline_width:
-                painter.setPen(QColor(outline_color))
-                for dx in range(-outline_width, outline_width + 1):
-                    for dy in range(-outline_width, outline_width + 1):
-                        if dx == 0 and dy == 0:
-                            continue
-                        painter.drawText(x + dx, y + dy, text)
-            painter.setPen(QColor(font_color))
-            painter.drawText(x, y, text)
+                line1 = "示例字幕"  # 单语只显示中文
+                line2 = None
+            
+            line1_width = metrics.horizontalAdvance(line1)
+            line2_width = metrics.horizontalAdvance(line2) if line2 else 0
+            line_height = metrics.height()
+            
+            # 行间距
+            line_gap = 4
+            total_text_height = line_height if not is_bilingual else (line_height * 2 + line_gap)
+            
+            # ===== 边距设置 =====
+            # 固定边距，确保文字与边框有足够距离
+            margin = 30  # 上下左右固定15像素边距
+            
+            # ===== 垂直位置判断 =====
+            # 位置选项: "底部居中", "顶部居中", "中部居中", "左下", "右下", "左上", "右上", "左中", "右中"
+            pos = position  # 当前位置字符串
+            
+            # 判断垂直方向
+            if '上' in pos or '顶' in pos:
+                v_align = 'top'
+            elif '下' in pos or '底' in pos:
+                v_align = 'bottom'
+            else:
+                v_align = 'center'
+            
+            # 判断水平方向
+            if '左' in pos:
+                h_align = 'left'
+            elif '右' in pos:
+                h_align = 'right'
+            else:
+                h_align = 'center'
+            
+            print(f"[字幕预览] 解析位置: v_align={v_align}, h_align={h_align}")
+            
+            # ===== 计算Y坐标 =====
+            # 可用高度 = 预览高度 - 上边距 - 下边距
+            available_height = preview_height - 2 * margin
+            
+            if v_align == 'top':
+                # 顶部对齐：文本块顶部在margin处
+                y1 = margin + metrics.ascent()
+            elif v_align == 'bottom':
+                # 底部对齐：文本块底部在 (preview_height - margin) 处
+                y1 = preview_height - margin - total_text_height + metrics.ascent()
+            else:
+                # 垂直居中
+                y1 = margin + (available_height - total_text_height) // 2 + metrics.ascent()
+            
+            # 第二行Y坐标
+            y2 = y1 + line_height + line_gap if is_bilingual else 0
+            
+            # ===== 计算X坐标 =====
+            available_width = preview_width - 2 * margin
+            
+            if h_align == 'left':
+                x1 = margin
+                x2 = margin
+            elif h_align == 'right':
+                x1 = preview_width - margin - line1_width
+                x2 = preview_width - margin - line2_width if line2 else 0
+            else:
+                # 水平居中
+                x1 = margin + (available_width - line1_width) // 2
+                x2 = margin + (available_width - line2_width) // 2 if line2 else 0
+            
+            # 确保X不会超出边界
+            x1 = max(margin, min(x1, preview_width - margin - line1_width))
+            if line2:
+                x2 = max(margin, min(x2, preview_width - margin - line2_width))
+            
+            print(f"[字幕预览] 第一行位置: ({x1}, {y1}), 第二行位置: ({x2}, {y2})")
+            
+            # ===== 绘制函数 =====
+            def draw_text_with_outline(text, x, y):
+                # 绘制描边
+                if display_outline > 0:
+                    painter.setPen(QColor(outline_color))
+                    offsets = [(-display_outline, 0), (display_outline, 0), 
+                               (0, -display_outline), (0, display_outline)]
+                    for dx, dy in offsets:
+                        painter.drawText(int(x + dx), int(y + dy), text)
+                # 绘制文字
+                painter.setPen(QColor(font_color))
+                painter.drawText(int(x), int(y), text)
+            
+            # 绘制第一行
+            draw_text_with_outline(line1, x1, y1)
+            
+            # 绘制第二行（只有双语时才绘制）
+            if is_bilingual and line2:
+                draw_text_with_outline(line2, x2, y2)
+            
             painter.end()
             return pixmap
+            
         except Exception as e:
             print(f"绘制字幕预览失败: {e}")
+            import traceback
+            traceback.print_exc()
             return None
 
     def _createColorSwatch(self, default_color):
@@ -3199,8 +3442,8 @@ class EnhancedMainWindow(QMainWindow):
         group = QGroupBox("4. 处理结果")
         group.setObjectName("resultSection")
         self.result_group = group  # 保存引用供缩放使用
-        group.setMinimumHeight(170)  # 增加最小高度
-        group.setMaximumHeight(220)  # 增加最大高度
+        group.setMinimumHeight(300)  # 增加最小高度
+        group.setMaximumHeight(420)  # 增加最大高度
         layout = QVBoxLayout(group)
         layout.setContentsMargins(10, 10, 10, 10)  # 稍微增加边距
         layout.setSpacing(8)  # 稍微增加间距
@@ -3210,8 +3453,8 @@ class EnhancedMainWindow(QMainWindow):
         self.result_scroll_area.setWidgetResizable(True)
         self.result_scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.result_scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self.result_scroll_area.setMinimumHeight(110)  # 增加最小可视高度
-        self.result_scroll_area.setMaximumHeight(150)  # 增加最大高度
+        self.result_scroll_area.setMinimumHeight(220)  # 增加最小可视高度
+        self.result_scroll_area.setMaximumHeight(350)  # 增加最大高度
         self.result_scroll_area.setStyleSheet("""
             QScrollArea {
                 border: 1px solid #ddd;
@@ -3507,6 +3750,9 @@ class EnhancedMainWindow(QMainWindow):
         self.subtitle_tabs.addTab(original_tab, "原始字幕")
         self.subtitle_tabs.addTab(converted_tab, "转换字幕")
         
+        # 连接标签页切换信号，动态更新统计信息
+        self.subtitle_tabs.currentChanged.connect(self.onSubtitleTabChanged)
+        
         # 字幕操作按钮 - 精简设计
         subtitle_buttons = QHBoxLayout()
         subtitle_buttons.setSpacing(8)
@@ -3598,6 +3844,13 @@ class EnhancedMainWindow(QMainWindow):
         preview_action.setShortcut('Ctrl+P')
         preview_action.triggered.connect(self.openPreview)
         tools_menu.addAction(preview_action)
+        
+        tools_menu.addSeparator()
+        
+        # 缓存清理功能
+        cache_clear_action = QAction('清理音频缓存', self)
+        cache_clear_action.triggered.connect(self.clearAudioCache)
+        tools_menu.addAction(cache_clear_action)
         
         # 视图菜单 - 修复缩放快捷键
         view_menu = menubar.addMenu('视图')
@@ -3900,7 +4153,9 @@ class EnhancedMainWindow(QMainWindow):
             # 统计字符数（去除时间戳和序号）
             clean_text = re.sub(r'\d+\n\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}\n', '', content)
             clean_text = re.sub(r'^\d+\n', '', clean_text, flags=re.MULTILINE)
-            char_count = len(clean_text.replace('\n', '').replace(' ', ''))
+            # 去除所有空白字符（空格、制表符、全角空格等）
+            import string
+            char_count = len(''.join(clean_text.split()))
             
             self.subtitle_stats.setText(f"统计: {subtitle_count}条字幕, {char_count}字符")
         except Exception as e:
@@ -4019,9 +4274,85 @@ class EnhancedMainWindow(QMainWindow):
         import re
         clean_text = re.sub(r'\d+\n\d{2}:\d{2}:\d{2},\d{3} --> \d{2}:\d{2}:\d{2},\d{3}\n', '', content)
         clean_text = re.sub(r'^\d+\n', '', clean_text, flags=re.MULTILINE)
-        char_count = len(clean_text.replace('\n', '').replace(' ', ''))
+        # 去除所有空白字符（空格、制表符、全角空格等）
+        char_count = len(''.join(clean_text.split()))
         
         self.subtitle_stats.setText(f"统计: {subtitle_count}条字幕, {char_count}字符 ({subtitle_type})")
+    
+    def onSubtitleTabChanged(self, index):
+        """当字幕标签页切换时，更新统计信息"""
+        if index == 0:
+            # 原始字幕标签页
+            content = self.original_subtitle_text.toPlainText()
+            if content and content.strip():
+                self.updateSubtitleStats(content, "原始字幕")
+            else:
+                self.subtitle_stats.setText("统计: 等待处理...")
+        elif index == 1:
+            # 转换字幕标签页
+            content = self.converted_subtitle_text.toPlainText()
+            if content and content.strip():
+                self.updateSubtitleStats(content, "转换字幕")
+            else:
+                self.subtitle_stats.setText("统计: 等待转换...")
+    
+    def clearAudioCache(self):
+        """清理音频缓存目录"""
+        import shutil
+        
+        # 获取缓存目录路径
+        cache_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "audio_cache")
+        
+        if not os.path.exists(cache_dir):
+            QMessageBox.information(self, "提示", "音频缓存目录不存在，无需清理。")
+            return
+        
+        # 统计缓存文件数量和大小
+        file_count = 0
+        total_size = 0
+        for f in os.listdir(cache_dir):
+            file_path = os.path.join(cache_dir, f)
+            if os.path.isfile(file_path):
+                file_count += 1
+                total_size += os.path.getsize(file_path)
+        
+        if file_count == 0:
+            QMessageBox.information(self, "提示", "音频缓存为空，无需清理。")
+            return
+        
+        # 计算大小显示
+        size_mb = total_size / (1024 * 1024)
+        
+        # 确认对话框
+        reply = QMessageBox.question(
+            self, 
+            "确认清理缓存",
+            f"确定要清理音频缓存吗？\n\n"
+            f"📁 缓存目录: {cache_dir}\n"
+            f"📊 文件数量: {file_count} 个\n"
+            f"💾 占用空间: {size_mb:.2f} MB\n\n"
+            f"⚠️ 清理后下次转换需要重新合成语音（可能较慢）",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No
+        )
+        
+        if reply == QMessageBox.Yes:
+            try:
+                # 删除缓存目录中的所有文件
+                for f in os.listdir(cache_dir):
+                    file_path = os.path.join(cache_dir, f)
+                    if os.path.isfile(file_path):
+                        os.remove(file_path)
+                
+                QMessageBox.information(
+                    self, 
+                    "清理完成", 
+                    f"✅ 已成功清理 {file_count} 个缓存文件\n💾 释放空间: {size_mb:.2f} MB"
+                )
+                print(f"🧹 音频缓存已清理: {file_count} 个文件, {size_mb:.2f} MB")
+            except Exception as e:
+                QMessageBox.critical(self, "清理失败", f"清理缓存时出错: {str(e)}")
+                print(f"❌ 清理缓存失败: {e}")
     
     def showAbout(self):
         """显示关于对话框"""
@@ -4065,99 +4396,101 @@ class EnhancedMainWindow(QMainWindow):
             self.load_stylesheet("style.qss")
     
     def calculateEstimatedTime(self):
-        """计算预估处理时间（优化并行处理后的乐观版本）
+        """
+        计算预估处理时间 (优化算法 v2.0)
+        基于文件大小、转换类型和字幕模式的加权计算
         
-        整体公式：总时间 = (文件系数 × 基础时间 + 处理步骤时间) × 并行优化系数 × 质量系数
+        公式：T_total = T_网络API + T_本地IO + T_视频渲染
         """
         try:
-            if not self.video_path:
-                return "无法估算"
+            if not self.video_path or not os.path.exists(self.video_path):
+                return "等待文件..."
             
-            # 获取文件大小和基础信息
+            # 1. 获取基础数据
             file_size_mb = os.path.getsize(self.video_path) / (1024 * 1024)
             
-            # 基础参数
+            # 🎯 获取视频时长（优先使用moviepy，失败则按码率估算）
+            estimated_minutes = 0
+            try:
+                from moviepy.editor import VideoFileClip
+                with VideoFileClip(self.video_path) as clip:
+                    estimated_minutes = clip.duration / 60.0
+            except Exception as e:
+                print(f"获取视频时长失败: {e}")
+                # 按高清视频平均码率估算 (1分钟 ≈ 15MB)
+                estimated_minutes = file_size_mb / 15.0
+            
+            # 获取用户配置
             conversion_type = self.conversion_combo.currentText()
             quality = self.quality_combo.currentText()
-            speed = self.speed_slider.value()
             
-            # 🎯 核心公式参数
-            # 基础时间系数 (分钟/MB) - 经过优化后更乐观
-            base_time_per_mb = 0.15  # 原来每MB约0.25分钟，现在优化到0.15分钟
-            
-            # 文件大小系数 - 对小文件更友好
-            if file_size_mb <= 50:
-                size_factor = 0.6  # 小文件 50MB以下
-            elif file_size_mb <= 150:
-                size_factor = 0.8  # 中等文件 50-150MB
-            elif file_size_mb <= 300:
-                size_factor = 1.0  # 标准文件 150-300MB
+            # 获取字幕模式
+            if hasattr(self, 'subtitle_embed_checkbox') and not self.subtitle_embed_checkbox.isChecked():
+                subtitle_mode = '不嵌入字幕'
+            elif hasattr(self, 'subtitle_mode_combo_main'):
+                subtitle_mode = self.subtitle_mode_combo_main.currentText()
             else:
-                size_factor = 1.2  # 大文件 300MB以上
+                subtitle_mode = '硬字幕（烧录到视频）'
             
-            # 🚀 并行优化系数 - 考虑新的并行处理能力
-            parallel_factor = 0.6  # 语音合成片段并行 + 批处理文件并行，理论加速60%
+            # 2. 定义时间系数 (单位：分钟)
             
-            # 📋 处理步骤时间（分钟）
-            steps_time = {
-                "解码提取": 0.3,          # 视频解码和音频提取，固定时间
-                "语音识别": file_size_mb * 0.05,  # 主要耗时，但API优化后更快
-                "文本翻译": 0.2 if "翻译" in conversion_type or conversion_type == "智能转换" else 0,
-                "语音合成": file_size_mb * 0.03,  # 并行处理后大幅优化
-                "视频编码": file_size_mb * 0.02,  # 编码优化
-                "系统开销": 0.5           # 固定系统开销
-            }
+            # A. 网络API处理时间 (STT + TTS)
+            # 语音识别约占时长的 30%，语音合成约占 25%
+            api_factor = 0.3 + 0.25  # STT + TTS
+            if "翻译" in conversion_type or conversion_type == "智能转换":
+                api_factor += 0.05  # 翻译增加5%
             
-            # 质量系数
-            quality_multiplier = {
-                "标准质量": 0.75,  # 更乐观的质量影响
-                "高质量": 1.0, 
-                "超清质量": 1.15   # 降低质量影响
-            }.get(quality, 1.0)
+            api_time = estimated_minutes * api_factor
             
-            # 🧮 应用整体公式
-            # 基础时间
-            base_time = file_size_mb * base_time_per_mb * size_factor
+            # B. 基础IO时间 (提取音频 + 文件操作)
+            # 每100MB 约需 0.1 分钟
+            io_time = (file_size_mb / 100.0) * 0.1
             
-            # 步骤总时间
-            total_steps_time = sum(steps_time.values())
+            # C. 渲染/编码时间 (关键瓶颈)
+            render_time = 0
+            if "硬字幕" in subtitle_mode:
+                # 硬字幕需要全视频重编码，非常耗时
+                # CPU编码通常接近 1:1 实时
+                quality_factor = {
+                    "标准质量": 0.8,
+                    "高质量": 1.0,
+                    "超清质量": 1.2
+                }.get(quality, 1.0)
+                render_time = estimated_minutes * 1.0 * quality_factor
+            else:
+                # 软字幕或不嵌入，仅需流复制 (ffmpeg copy)
+                # 极快，每100MB 约 0.2 分钟
+                render_time = (file_size_mb / 100.0) * 0.2
             
-            # 应用并行优化和质量系数
-            total_minutes = (base_time + total_steps_time) * parallel_factor * quality_multiplier
+            # 3. 计算总时间
+            total_minutes = api_time + io_time + render_time
             
-            # 🎛️ 微调因子
-            # 语速影响（简化）
-            if speed > 120:
-                total_minutes *= 1.05  # 高速略增加时间
-            elif speed < 80:
-                total_minutes *= 0.95  # 低速略减少时间
+            # 加上固定的系统开销 (API握手、加载模型等)
+            total_minutes += 0.5
             
-            # 转换类型影响
-            if conversion_type == "智能转换":
-                total_minutes *= 1.1  # 智能转换稍微增加时间
+            # 📊 合理范围控制
+            total_minutes = max(0.5, total_minutes)  # 最少30秒
             
-            # 📊 合理范围控制 - 更乐观的上下限
-            total_minutes = max(0.5, min(30, total_minutes))  # 最少30秒，最多30分钟
-            
-            # 🎯 格式化显示
+            # 4. 格式化输出
             total_seconds = int(total_minutes * 60)
+            
             if total_seconds < 60:
-                return f"{total_seconds}秒"
+                return f"约 {total_seconds} 秒"
             elif total_seconds < 3600:
-                minutes = total_seconds // 60
-                seconds = total_seconds % 60
-                if seconds > 0:
-                    return f"{minutes}分{seconds}秒"
+                m = total_seconds // 60
+                s = total_seconds % 60
+                if s > 0:
+                    return f"约 {m}分{s}秒"
                 else:
-                    return f"{minutes}分钟"
+                    return f"约 {m}分钟"
             else:
-                hours = total_seconds // 3600
-                minutes = (total_seconds % 3600) // 60
-                return f"{hours}小时{minutes}分钟"
-                
+                h = total_seconds // 3600
+                m = (total_seconds % 3600) // 60
+                return f"约 {h}小时{m}分"
+
         except Exception as e:
-            print(f"计算预估时间失败: {e}")
-            return "2-8分钟"  # 更乐观的默认估计
+            print(f"估算时间出错: {e}")
+            return "约 2-3分钟"
     
     def parseTimeToSeconds(self, time_str):
         """将时间字符串转换为秒数"""
@@ -4234,9 +4567,23 @@ class EnhancedMainWindow(QMainWindow):
         else:  # 智能转换，传递两种发音人，让ProcessThread动态选择
             voice_type = "auto_detect"  # 特殊标记，表示需要动态选择
         
+        # 先定义字幕样式参数
+        subtitle_style = None
+        if hasattr(self, 'subtitle_font_combo'):
+            subtitle_style = {
+                'font_family': self.subtitle_font_combo.currentFont().family(),
+                'font_size': self.subtitle_font_size.value(),
+                'font_color': self.subtitle_font_color_btn.property('pickedColor') or '#FFFFFF',
+                'outline_color': self.subtitle_outline_color_btn.property('pickedColor') or '#000000',
+                'outline_width': self.subtitle_outline_width.value(),
+                'position': self.subtitle_position_combo.currentText(),
+            }
+        
         # 收集所有参数
         voice_params = {
-            'voice_type': self.voice_combo.currentData(),
+            'voice_type': voice_type,  # 使用前面已计算的 voice_type
+            'voice_type_cn': self.voice_combo_cn.currentText().split(' (')[0],  # 中文发音人
+            'voice_type_en': self.voice_combo_en.currentText().split(' (')[0],  # 英文发音人
             'speed': self.speed_slider.value(),
             'volume': self.volume_slider.value(),
             'subtitle_mode': subtitle_mode,
@@ -4247,18 +4594,6 @@ class EnhancedMainWindow(QMainWindow):
             # 传递可能已编辑的字幕内容
             'edited_subtitle_content': self.original_subtitle_text.toPlainText() if not self.original_subtitle_text.isReadOnly() and self.original_subtitle_text.toPlainText() else None
         }
-
-        # 字幕样式参数（仅在界面存在时添加）
-        if hasattr(self, 'subtitle_font_combo'):
-            style_opts = {
-                'font_family': self.subtitle_font_combo.currentFont().family(),
-                'font_size': self.subtitle_font_size.value(),
-                'font_color': self.subtitle_font_color_btn.property('pickedColor') or '#FFFFFF',
-                'outline_color': self.subtitle_outline_color_btn.property('pickedColor') or '#000000',
-                'outline_width': self.subtitle_outline_width.value(),
-                'position': self.subtitle_position_combo.currentText(),
-            }
-            voice_params['subtitle_style'] = style_opts
         
         # 添加翻译配置
         try:
@@ -4284,6 +4619,7 @@ class EnhancedMainWindow(QMainWindow):
         self.process_thread.progress.connect(self.update_progress)
         self.process_thread.finished.connect(self.on_process_finished)
         self.process_thread.subtitle_ready.connect(self.on_subtitle_ready)
+        self.process_thread.review_required.connect(self.on_review_required)  # 新增：字幕审核信号
         self.process_thread.paused.connect(self.on_process_paused)
         self.process_thread.resumed.connect(self.on_process_resumed)
         self.process_thread.start()
@@ -4497,12 +4833,212 @@ class EnhancedMainWindow(QMainWindow):
     def on_process_resumed(self):
         """处理恢复回调"""
         print("▶️ 处理已恢复")
+    
+    def on_review_required(self):
+        """字幕审核请求回调 - 非阻塞式流程让用户编辑字幕"""
+        print("📝 进入字幕审核模式")
+        
+        # 切换到字幕标签页
+        self.subtitle_tabs.setCurrentIndex(0)  # 原始字幕标签
+        
+        # 允许编辑原始字幕
+        self.original_subtitle_text.setReadOnly(False)
+        self.original_subtitle_text.setStyleSheet("""
+            QTextEdit {
+                background-color: #fffde7;  /* 淡黄色背景提示可编辑 */
+                border: 2px solid #ffc107;
+            }
+        """)
+        
+        # 更新结果显示区提示用户
+        self.updateResultDisplay(
+            "✏️ **语音识别完成！**\n\n"
+            "请在左侧「原始字幕」区域检查并编辑识别结果。\n\n"
+            "• 您可以直接修改识别错误的文字\n"
+            "• 编辑完成后，点击下方「继续」按钮进行下一步\n"
+            "• 点击「取消」可终止处理",
+            "info"
+        )
+        
+        # 把停止按钮改成「继续」按钮
+        self.stop_btn.setText("✓ 继续")
+        self.stop_btn.setIcon(self.style().standardIcon(QStyle.SP_DialogApplyButton))
+        self.stop_btn.setStyleSheet("QPushButton { background-color: #4CAF50; color: white; font-weight: bold; }")
+        
+        # 断开原有连接，连接到继续处理函数
+        try:
+            self.stop_btn.clicked.disconnect()
+        except:
+            pass
+        self.stop_btn.clicked.connect(self._continueAfterReview)
+        
+        # 添加取消按钮功能 (使用处理按钮作为取消)
+        self.process_btn.setEnabled(True)
+        self.process_btn.setText("✕ 取消")
+        self.process_btn.setStyleSheet("QPushButton { background-color: #f44336; color: white; }")
+        try:
+            self.process_btn.clicked.disconnect()
+        except:
+            pass
+        self.process_btn.clicked.connect(self._cancelReview)
+    
+    def _continueAfterReview(self):
+        """用户确认字幕后继续处理"""
+        # 获取可能已编辑的内容
+        edited_content = self.original_subtitle_text.toPlainText()
+        
+        # 恢复只读状态和样式
+        self.original_subtitle_text.setReadOnly(True)
+        self.original_subtitle_text.setStyleSheet("")
+        
+        # 恢复按钮状态
+        self.stop_btn.setText("暂停")
+        self.stop_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPause))
+        self.stop_btn.setStyleSheet("")
+        try:
+            self.stop_btn.clicked.disconnect()
+        except:
+            pass
+        self.stop_btn.clicked.connect(self.toggleProcessing)
+        
+        self.process_btn.setEnabled(False)
+        self.process_btn.setText("处理中...")
+        self.process_btn.setStyleSheet("")
+        
+        # 更新状态
+        self.updateResultDisplay("▶️ 正在继续处理...", "processing")
+        
+        # 继续处理
+        if hasattr(self, 'process_thread') and self.process_thread:
+            self.process_thread.continue_after_review(edited_content)
+    
+    def _cancelReview(self):
+        """用户取消字幕审核"""
+        # 恢复只读状态和样式
+        self.original_subtitle_text.setReadOnly(True)
+        self.original_subtitle_text.setStyleSheet("")
+        
+        # 恢复按钮
+        self.stop_btn.setText("暂停")
+        self.stop_btn.setIcon(self.style().standardIcon(QStyle.SP_MediaPause))
+        self.stop_btn.setStyleSheet("")
+        try:
+            self.stop_btn.clicked.disconnect()
+        except:
+            pass
+        self.stop_btn.clicked.connect(self.toggleProcessing)
+        
+        self.process_btn.setText("开始转换")
+        self.process_btn.setStyleSheet("")
+        try:
+            self.process_btn.clicked.disconnect()
+        except:
+            pass
+        self.process_btn.clicked.connect(self.startProcessing)
+        
+        # 停止处理
+        self.stopProcessing()
+    
+    def getVideoDuration(self, video_path):
+        """获取视频时长（秒）
+        
+        Args:
+            video_path: 视频文件路径
+            
+        Returns:
+            tuple: (时长秒数, 格式化的时长字符串)
+        """
+        try:
+            import subprocess
+            import json
+            
+            # 方法1：使用 FFprobe 获取视频时长
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            ffprobe_paths = [
+                os.path.join(current_dir, 'ffmpeg', 'bin', 'ffprobe.exe'),
+                os.path.join(current_dir, 'ffprobe.exe'),
+                'ffprobe'  # 系统 PATH
+            ]
+            
+            ffprobe_path = None
+            for path in ffprobe_paths:
+                if os.path.exists(path) or path == 'ffprobe':
+                    ffprobe_path = path
+                    break
+            
+            if ffprobe_path:
+                cmd = [
+                    ffprobe_path, '-v', 'quiet',
+                    '-print_format', 'json',
+                    '-show_format',
+                    video_path
+                ]
+                
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30, encoding='utf-8', errors='replace')
+                if result.returncode == 0:
+                    data = json.loads(result.stdout)
+                    duration_seconds = float(data.get('format', {}).get('duration', 0))
+                    
+                    if duration_seconds > 0:
+                        return duration_seconds, self.formatDuration(duration_seconds)
+            
+        except Exception as e:
+            print(f"FFprobe获取视频时长失败: {e}")
+        
+        # 方法2：使用 MoviePy 作为备选
+        try:
+            from moviepy.editor import VideoFileClip
+            clip = VideoFileClip(video_path)
+            duration_seconds = clip.duration
+            clip.close()
+            
+            if duration_seconds > 0:
+                return duration_seconds, self.formatDuration(duration_seconds)
+                
+        except Exception as e:
+            print(f"MoviePy获取视频时长失败: {e}")
+        
+        return 0, "未知"
+    
+    def formatDuration(self, seconds):
+        """格式化时长为可读字符串
+        
+        Args:
+            seconds: 秒数
+            
+        Returns:
+            格式化的时长字符串
+        """
+        if seconds <= 0:
+            return "未知"
+        
+        seconds = int(seconds)
+        if seconds < 60:
+            return f"{seconds}秒"
+        elif seconds < 3600:
+            minutes = seconds // 60
+            secs = seconds % 60
+            if secs > 0:
+                return f"{minutes}分{secs}秒"
+            else:
+                return f"{minutes}分钟"
+        else:
+            hours = seconds // 3600
+            minutes = (seconds % 3600) // 60
+            return f"{hours}小时{minutes}分钟"
 
     @pyqtSlot(bool, str)
     def on_process_finished(self, success, message):
         # 停止进度定时器
         if hasattr(self, 'progress_timer') and self.progress_timer.isActive():
             self.progress_timer.stop()
+        
+        # 计算处理耗时
+        elapsed_time = 0
+        elapsed_text = "未知"
+        if hasattr(self, 'start_time'):
+            elapsed_time = time.time() - self.start_time
+            elapsed_text = self.formatDuration(elapsed_time)
             
         # 重置处理状态
         self.is_processing = False
@@ -4513,6 +5049,12 @@ class EnhancedMainWindow(QMainWindow):
         if success:
             # message现在是文件路径
             self.last_output_path = message
+            
+            # 获取视频时长
+            video_duration = 0
+            video_duration_text = "未知"
+            if hasattr(self, 'video_path') and self.video_path:
+                video_duration, video_duration_text = self.getVideoDuration(self.video_path)
             
             # 获取文件信息
             try:
@@ -4525,21 +5067,47 @@ class EnhancedMainWindow(QMainWindow):
 📁 输出文件: {file_name}
 📂 保存目录: {dir_name}
 📏 文件大小: {file_size:.1f} MB
+🎬 视频时长: {video_duration_text}
+⏱️ 处理耗时: {elapsed_text}
 
 """
             except:
                 result_text = f"""✅ 处理成功完成！
 
 📁 输出文件: {message}
+🎬 视频时长: {video_duration_text}
+⏱️ 处理耗时: {elapsed_text}
 
 """
             
             self.updateResultDisplay(result_text, "success")
             
+            # 🧹 清理中间文件，只保留最终的MP4和SRT
+            try:
+                if hasattr(self, 'video_path') and self.video_path:
+                    video_dir = os.path.dirname(self.video_path)
+                    video_filename = os.path.basename(self.video_path)
+                    
+                    # 获取转换类型并生成转换后缀
+                    if hasattr(self, 'conversion_combo'):
+                        conversion_type = self.conversion_combo.currentText()
+                        conversion_suffix = conversion_type.replace("转", "_to_").replace("中文", "cn").replace("英文", "en")
+                        
+                        # 使用SubtitlePathManager进行清理
+                        path_manager = SubtitlePathManager(video_dir, video_filename)
+                        cleanup_result = path_manager.cleanup_intermediate_files(conversion_suffix)
+                        
+                        if cleanup_result['cleaned_count'] > 0:
+                            result_text += f"\n🧹 已清理 {cleanup_result['cleaned_count']} 个中间文件"
+            except Exception as cleanup_error:
+                print(f"⚠️ 清理中间文件时出错: {cleanup_error}")
+            
             # 启用结果操作按钮
             # 按钮已删除，无需启用
             
-            QMessageBox.information(self, "处理完成", f"视频处理成功完成！\n\n输出文件：{os.path.basename(message)}")
+            # 构建完成弹窗消息
+            completion_msg = f"视频处理成功完成！\n\n输出文件：{os.path.basename(message)}\n🎬 视频时长: {video_duration_text}\n⏱️ 处理耗时: {elapsed_text}"
+            QMessageBox.information(self, "处理完成", completion_msg)
             self.status_label.setText("处理完成")
         else:
             # 更新结果显示
@@ -4553,6 +5121,7 @@ class EnhancedMainWindow(QMainWindow):
             self.status_label.setText("处理失败")
         
         self.process_thread = None
+
 
     def set_controls_enabled(self, enabled):
         """统一设置控件的可用状态"""
@@ -4735,6 +5304,31 @@ def main():
     app.setApplicationVersion("1.0")
 
     # 设置应用程序图标
+    try:
+        custom_icon = app_icon.create_app_icon()
+        app.setWindowIcon(custom_icon)
+    except:
+        # 备用方案：使用系统图标
+        app.setWindowIcon(app.style().standardIcon(QStyle.SP_MediaPlay))
+
+    # NEW: 使用现代字体
+    font = QFontDatabase.systemFont(QFontDatabase.GeneralFont)
+    app.setFont(font)
+
+    # 检查语音试听功能依赖
+    if QT_MULTIMEDIA_AVAILABLE:
+        print("✅ 语音试听功能依赖检查通过 (使用Qt多媒体)")
+    else:
+        print("⚠️ PyQt5.QtMultimedia 不可用，将使用系统默认音频播放器")
+        print("语音试听功能仍可正常使用，但需要系统安装音频播放器")
+
+    window = EnhancedMainWindow()
+    window.show()
+
+    sys.exit(app.exec_())
+
+if __name__ == "__main__":
+    main()
     try:
         custom_icon = app_icon.create_app_icon()
         app.setWindowIcon(custom_icon)

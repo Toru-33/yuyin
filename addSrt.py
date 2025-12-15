@@ -4,6 +4,15 @@ import sys
 import shutil
 import tempfile
 
+# 导入FFmpeg路径配置
+try:
+    from ffmpeg_config import get_ffmpeg_path, get_ffprobe_path
+    FFMPEG_CMD = get_ffmpeg_path()
+    FFPROBE_CMD = get_ffprobe_path()
+except ImportError:
+    FFMPEG_CMD = "ffmpeg"
+    FFPROBE_CMD = "ffprobe"
+
 def normalize_path_for_ffmpeg(path):
     """标准化路径以适配FFmpeg的subtitles滤镜"""
     # 转换为绝对路径
@@ -14,6 +23,42 @@ def normalize_path_for_ffmpeg(path):
         path = path.replace('\\', '/')
     
     return path
+
+def get_windows_font_path():
+    """获取Windows系统中的中文字体路径"""
+    # 优先使用的字体列表
+    fonts = [
+        "msyh.ttc",      # 微软雅黑 (TTC)
+        "msyh.ttf",      # 微软雅黑 (TTF)
+        "simhei.ttf",    # 黑体
+        "simsun.ttc",    # 宋体
+        "arial.ttf"      # 英文Fallback
+    ]
+    
+    font_dir = "C:/Windows/Fonts"
+    
+    for font in fonts:
+        font_path = os.path.join(font_dir, font)
+        if os.path.exists(font_path):
+            # 转换为正斜杠，适配FFmpeg
+            return font_path.replace('\\', '/')
+            
+    return None
+
+def srt_time_to_ass(time_str):
+    """将SRT时间格式 (00:00:00,000) 转换为 ASS时间格式 (0:00:00.00)"""
+    try:
+        parts = time_str.replace(',', '.').split(':')
+        h = int(parts[0])
+        m = int(parts[1])
+        s_parts = parts[2].split('.')
+        s = int(s_parts[0])
+        ms = int(s_parts[1]) if len(s_parts) > 1 else 0
+        
+        # ASS 时间格式为 h:mm:ss.cs (cs是 centiseconds, 10ms)
+        return f"{h}:{m:02d}:{s:02d}.{ms//10:02d}"
+    except:
+        return time_str
 
 def copy_to_temp_ascii_path(file_path):
     """将包含中文的文件复制到临时的ASCII路径"""
@@ -43,33 +88,141 @@ def cleanup_temp_files(temp_dir):
         except Exception as e:
             print(f"⚠️ 清理临时文件时出错: {e}")
 
-def convert_srt_to_ass(srt_file):
-    """将SRT字幕文件转换为ASS格式，用于硬字幕烧录"""
+def get_video_info(video_path):
+    """获取视频分辨率信息"""
     try:
-        # 创建临时ASS文件
+        cmd = [
+            FFPROBE_CMD, 
+            "-v", "error", 
+            "-select_streams", "v:0", 
+            "-show_entries", "stream=width,height", 
+            "-of", "csv=s=x:p=0", 
+            video_path
+        ]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode == 0:
+            parts = result.stdout.strip().split('x')
+            if len(parts) == 2:
+                return int(parts[0]), int(parts[1])
+    except Exception as e:
+        print(f"⚠️ 获取视频分辨率失败: {e}")
+    return 1280, 720  # 默认 720p
+
+def convert_srt_to_ass(srt_file, style_options=None, video_width=1280, video_height=720):
+    """
+    将SRT字幕文件转换为ASS格式，包含自定义样式
+    根据视频分辨率动态缩放字号和边框
+    """
+    try:
+        # 计算缩放比例 (相对于 720p 的基准)
+        # 如果用户在UI上看着 720p 的预览觉得 24号字合适，
+        # 那么在 1080p 视频上应该自动变成 36号字
+        scale_factor = video_height / 720.0
+        
+        # 默认样式
+        style = {
+            'font_family': 'Microsoft YaHei',
+            'font_size': int(24 * scale_factor),      # 动态缩放
+            'font_color': '&H00FFFFFF',
+            'outline_color': '&H00000000',
+            'outline_width': max(1, int(2 * scale_factor)), # 动态缩放
+            'shadow_width': max(0, int(1 * scale_factor)),  # 动态缩放
+            'alignment': 2,
+            'margin_v': int(20 * scale_factor)        # 动态缩放
+        }
+        
+        # 更新样式配置
+        if style_options:
+            # 颜色转换 hex -> ASS
+            def hex_to_ass_color(hex_color):
+                if not hex_color or not hex_color.startswith('#'): return '&H00FFFFFF'
+                r = hex_color[1:3]
+                g = hex_color[3:5]
+                b = hex_color[5:7]
+                return f"&H00{b}{g}{r}"
+            
+            if 'font_family' in style_options: 
+                style['font_family'] = style_options.get('font_family', 'Microsoft YaHei')
+            
+            if 'font_size' in style_options: 
+                # 获取用户设定的字号，并应用缩放
+                base_size = int(style_options.get('font_size', 24))
+                style['font_size'] = int(base_size * scale_factor)
+                
+            if 'font_color' in style_options: 
+                style['font_color'] = hex_to_ass_color(style_options.get('font_color'))
+                
+            if 'outline_color' in style_options: 
+                style['outline_color'] = hex_to_ass_color(style_options.get('outline_color'))
+                
+            if 'outline_width' in style_options: 
+                base_outline = int(style_options.get('outline_width', 1))
+                style['outline_width'] = max(1, int(base_outline * scale_factor))
+            
+            # 位置映射
+            pos_map = {
+                '底部居中': 2, 'Bottom Center': 2,
+                '顶部居中': 8, 'Top Center': 8,
+                '左下': 1, 'Bottom Left': 1,
+                '右下': 3, 'Bottom Right': 3,
+                '左上': 7, 'Top Left': 7,
+                '右上': 9, 'Top Right': 9,
+                '中部居中': 5, 'Center': 5
+            }
+            pos = style_options.get('position', '底部居中')
+            style['alignment'] = pos_map.get(pos, 2)
+
+        # 读取SRT文件
+        with open(srt_file, 'r', encoding='utf-8') as f:
+            srt_content = f.read()
+
+        # 解析SRT
+        import re
+        pattern = r'(\d+)\n([\d:,]+) --> ([\d:,]+)\n(.*?)(?=\n\d+\n|\n*$)'
+        matches = re.findall(pattern, srt_content, re.DOTALL)
+
+        if not matches:
+            print("⚠️ SRT解析为空")
+            return None, None
+
+        # 生成ASS头部
+        # 关键修复: PlayResX/Y 设为实际视频分辨率以保证绝对定位和大小正确
+        header = f"""[Script Info]
+Title: Auto Generated Subtitle
+ScriptType: v4.00+
+Collisions: Normal
+PlayResX: {video_width}
+PlayResY: {video_height}
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,{style['font_family']},{style['font_size']},{style['font_color']},{style['font_color']},{style['outline_color']},{style['outline_color']},-1,0,0,0,100,100,0,0,1,{style['outline_width']},{style['shadow_width']},{style['alignment']},10,10,{style['margin_v']},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+        
+        # 生成ASS内容
         temp_dir = tempfile.mkdtemp()
         ass_file = os.path.join(temp_dir, "temp_subtitle.ass")
         
-        # 使用FFmpeg转换SRT到ASS
-        cmd = [
-            'ffmpeg', '-y',
-            '-i', srt_file,
-            '-c:s', 'ass',
-            ass_file
-        ]
+        with open(ass_file, 'w', encoding='utf-8-sig') as f: # utf-8-sig 对于某些播放器兼容性更好
+            f.write(header)
+            for _, start, end, text in matches:
+                start_ass = srt_time_to_ass(start)
+                end_ass = srt_time_to_ass(end)
+                # 清理文本: 移除HTML标签，把换行转为 \N
+                clean_text = re.sub(r'<[^>]+>', '', text).strip().replace('\n', '\\N')
+                f.write(f"Dialogue: 0,{start_ass},{end_ass},Default,,0,0,0,,{clean_text}\n")
         
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
-        
-        if result.returncode == 0 and os.path.exists(ass_file):
-            print(f"🔄 SRT转ASS成功: {ass_file}")
-            return ass_file, temp_dir
-        else:
-            print(f"⚠️ SRT转ASS失败: {result.stderr}")
-            cleanup_temp_files(temp_dir)
-            return None, None
-            
+        print(f"✅ 自定义ASS生成成功: {ass_file}")
+        return ass_file, temp_dir
+
     except Exception as e:
-        print(f"⚠️ SRT转ASS异常: {str(e)}")
+        print(f"⚠️ 自定义ASS生成失败: {str(e)}")
+        import traceback
+        traceback.print_exc()
         return None, None
 
 def parse_srt_to_drawtext(srt_file):
@@ -94,11 +247,12 @@ def parse_srt_to_drawtext(srt_file):
         
         # 改进的文本转义函数
         def escape_drawtext(text):
-            """对drawtext滤镜进行更robust的文本转义"""
-            # 移除换行符并清理空白
-            text = text.strip().replace('\n', ' ').replace('\r', ' ')
-            # 移除多余空格
-            text = ' '.join(text.split())
+            """对drawtext滤镜进行更robust的文本转义，保留行分隔用于双语上下行显示"""
+            # 保留换行为 \n，让两种语言分行显示；去除回车
+            text = text.replace('\r', '')
+            # 转义换行给drawtext
+            text = text.replace('\n', r'\n')
+            text = text.strip()
             
             # 转义特殊字符 - 按照FFmpeg drawtext滤镜要求
             escape_chars = {
@@ -160,7 +314,7 @@ def parse_srt_to_drawtext(srt_file):
         print(f"⚠️ 解析SRT文件失败: {str(e)}")
         return None
 
-def run(video_file, subtitle_file, output_file, hard_subtitle=True):
+def run(video_file, subtitle_file, output_file, hard_subtitle=True, style_options=None):
     """
     将字幕嵌入视频
     
@@ -169,164 +323,188 @@ def run(video_file, subtitle_file, output_file, hard_subtitle=True):
         subtitle_file: 字幕文件路径
         output_file: 输出视频文件路径
         hard_subtitle: True=硬字幕(烧录到画面), False=软字幕(可切换)
+        style_options: 字幕样式选项
     
     Returns:
         bool: 是否成功
     """
     temp_subtitle_dir = None
     temp_video_dir = None
+    ass_temp_dir = None  # 初始化变量防止引用错误
+
+
     try:
-        # 验证输入文件
+        # 1. 验证输入文件
         if not os.path.exists(video_file):
             raise FileNotFoundError(f"视频文件不存在: {video_file}")
         if not os.path.exists(subtitle_file):
             raise FileNotFoundError(f"字幕文件不存在: {subtitle_file}")
         
-        # 检查字幕文件是否为空
         if os.path.getsize(subtitle_file) == 0:
             print("⚠️ 警告：字幕文件为空，无法嵌入字幕")
             return False
         
-        # 确保输出目录存在
         output_dir = os.path.dirname(output_file)
         if output_dir and not os.path.exists(output_dir):
             os.makedirs(output_dir)
         
-        # 处理中文路径 - 字幕文件和视频文件都需要处理
+        # 2. 处理中文路径 - 创建临时文件
+        # (FFmpeg 甚至在 -i 参数中有时也会因为编码问题找不到中文路径，所以这一步很好，保留)
         temp_subtitle, temp_subtitle_dir = copy_to_temp_ascii_path(subtitle_file)
         temp_video, temp_video_dir = copy_to_temp_ascii_path(video_file)
         
+        # 创建一个临时输出文件路径 (同在 temp_video_dir 下，避免中文输出路径问题)
+        temp_output = os.path.join(temp_video_dir, "temp_output.mp4")
+
         print(f"📋 调试信息:")
-        print(f"   原始视频路径: {video_file}")
-        print(f"   临时视频路径: {temp_video}")
-        print(f"   原始字幕路径: {subtitle_file}")
-        print(f"   临时字幕路径: {temp_subtitle}")
-        
+        print(f"   原始视频: {video_file}")
+        print(f"   临时视频: {temp_video}")
+        print(f"   临时字幕: {temp_subtitle}")
+
         if hard_subtitle:
-            # 硬字幕 - 尝试真正的字幕烧录
             print("🔥 硬字幕模式：将字幕烧录到视频画面中")
             
-            # 方法1：尝试解析SRT并使用drawtext烧录
-            drawtext_filter = parse_srt_to_drawtext(temp_subtitle)
+            # 获取视频分辨率以适配ASS样式
+            v_width, v_height = get_video_info(video_file)
+            print(f"   视频分辨率: {v_width}x{v_height}")
             
-            if drawtext_filter:
-                print("   方法1: 使用drawtext滤镜烧录字幕...")
-                print(f"   生成的滤镜长度: {len(drawtext_filter)} 字符")
-                
-                cmd = [
-                    'ffmpeg', '-y',
-                    '-i', temp_video,
-                    '-vf', drawtext_filter,
-                    '-c:v', 'libx264',
-                    '-c:a', 'copy',
-                    output_file
-                ]
-                
-                print(f"🚀 执行drawtext烧录命令...")
-                result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
-                
-                if result.returncode == 0:
-                    print(f"✅ drawtext硬字幕烧录成功: {output_file}")
-                    return True
-                else:
-                    print(f"⚠️ drawtext方法失败: {result.stderr}")
-            
-            # 方法2：尝试使用ass滤镜（修复版）
-            ass_file, ass_temp_dir = convert_srt_to_ass(temp_subtitle)
+            # ====== ASS 转换 ======
+            ass_file, ass_temp_dir = convert_srt_to_ass(temp_subtitle, style_options, v_width, v_height)
             
             if ass_file:
-                print("   方法2: 使用ASS滤镜烧录字幕...")
+                print("   方法1 (首选): 使用ASS滤镜 + 自定义样式烧录字幕...")
                 
-                # 修复ASS路径处理 - 使用更简单可靠的方法  
                 try:
-                    # 直接使用原始路径，让subprocess处理
-                    print(f"   ASS字幕路径: {ass_file}")
+                    # ====== 核心修复区 - 使用 cwd 方法 ======
+                    # 关键: 在ASS文件所在目录运行FFmpeg，滤镜只使用文件名，避免所有路径转义问题
                     
-                    # 使用subtitles滤镜代替ass滤镜，更稳定
+                    ass_dir = os.path.dirname(ass_file)
+                    ass_filename = os.path.basename(ass_file)  # 只取文件名: temp_subtitle.ass
+                    
+                    # 输入输出使用绝对路径 + 正斜杠
+                    video_path_abs = os.path.abspath(temp_video).replace('\\', '/')
+                    output_path_abs = os.path.abspath(temp_output).replace('\\', '/')
+                    
+                    # 滤镜只使用文件名，不需要任何转义！
+                    filter_arg = f"subtitles={ass_filename}"
+
                     cmd = [
-                        'ffmpeg', '-y',
-                        '-i', temp_video,
-                        '-vf', f"subtitles={ass_file}",
+                        FFMPEG_CMD, '-y',
+                        '-i', video_path_abs,
+                        '-vf', filter_arg,
                         '-c:v', 'libx264',
+                        '-preset', 'ultrafast',
                         '-c:a', 'copy',
-                        output_file
+                        output_path_abs
                     ]
                     
                     print(f"🚀 执行ASS烧录命令...")
-                    result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
+                    print(f"   滤镜: {filter_arg}")
+                    print(f"   工作目录: {ass_dir}")
                     
-                    # 清理ASS临时文件
-                    cleanup_temp_files(ass_temp_dir)
+                    result = subprocess.run(
+                        cmd,
+                        cwd=ass_dir,  # 关键: 在ASS目录运行
+                        capture_output=True,
+                        text=True,
+                        encoding='utf-8',
+                        errors='replace'
+                    )
                     
                     if result.returncode == 0:
-                        print(f"✅ ASS硬字幕烧录成功: {output_file}")
-                        return True
+                        # 检查文件是否真的生成
+                        if os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
+                            print(f"✅ ASS硬字幕烧录成功")
+                            # 将临时输出移动到用户指定的最终路径
+                            shutil.copy2(temp_output, output_file)
+                            
+                            # 清理临时文件
+                            try:
+                                os.remove(temp_output)
+                                cleanup_temp_files(ass_temp_dir)
+                                cleanup_temp_files(temp_subtitle_dir) # 清理字幕临时
+                                cleanup_temp_files(temp_video_dir)    # 清理视频临时
+                            except Exception as e:
+                                print(f"⚠️ 清理临时文件时由小错误: {e}")
+                                
+                            print(f"✅ 文件已保存: {output_file}")
+                            return True
+                        else:
+                             print("⚠️ FFmpeg 返回成功但输出文件不存在或为空。")
+                             print(f"Stderr: {result.stderr}")
+                             return False
                     else:
-                        print(f"⚠️ ASS方法失败: {result.stderr}")
+                        print(f"⚠️ ASS方法失败 (code={result.returncode})")
+                        # 打印更多日志以便排查
+                        print(f"错误详情:\n{result.stderr}")
+                        cleanup_temp_files(ass_temp_dir)
+                        return False
                         
                 except Exception as e:
-                    print(f"⚠️ ASS方法执行错误: {e}")
+                    print(f"⚠️ ASS方法执行过程中发生异常: {e}")
                     cleanup_temp_files(ass_temp_dir)
+                    import traceback
+                    traceback.print_exc()
+                    return False
+            else:
+                print("❌ ASS转换失败，无法烧录字幕")
+                return False
+        else:
+            # 软字幕模式 - 将字幕作为独立轨道封装到视频中
+            print("📋 软字幕模式：将字幕嵌入为可选轨道")
             
-            # 方法3：回退到带强制标记的软字幕方案
-            print("   方法3: 使用强制显示的字幕轨道...")
-            print("⚠️  注意：创建带强制标记的字幕轨道（在多数播放器中会自动显示）")
+            # 创建临时输出文件路径
+            temp_output = os.path.join(temp_video_dir, "temp_output.mp4")
             
             cmd = [
-                'ffmpeg', '-y',
+                FFMPEG_CMD, '-y',
                 '-i', temp_video,
                 '-i', temp_subtitle,
-                '-c:v', 'copy',
-                '-c:a', 'copy',
-                '-c:s', 'mov_text',
-                '-map', '0:v',
-                '-map', '0:a',
-                '-map', '1:s',
-                '-metadata:s:s:0', 'forced=1',    # 强制显示
-                '-metadata:s:s:0', 'default=1',   # 默认字幕
-                '-disposition:s:0', 'default+forced',  # 强制和默认标记
-                output_file
+                '-c:v', 'copy',          # 复制视频流
+                '-c:a', 'copy',          # 复制音频流
+                '-c:s', 'mov_text',      # 字幕编码为mov_text格式
+                '-map', '0:v',           # 映射视频流
+                '-map', '0:a?',          # 映射音频流（如果存在）
+                '-map', '1:s',           # 映射字幕流
+                temp_output
             ]
-        
-        else:
-            # 软字幕 - 作为独立轨道嵌入，可在播放器中切换
-            print("💾 软字幕模式：将字幕作为独立轨道嵌入")
-            cmd = [
-                'ffmpeg', '-y',
-                '-i', temp_video,
-                '-i', temp_subtitle,
-                '-c:v', 'copy',       # 复制视频流，不重新编码
-                '-c:a', 'copy',       # 复制音频流
-                '-c:s', 'mov_text',   # 字幕编码为mov_text
-                '-map', '0:v',        # 映射视频流
-                '-map', '0:a',        # 映射音频流  
-                '-map', '1:s',        # 映射字幕流
-                output_file
-            ]
-        
-        print(f"🚀 执行FFmpeg命令: {' '.join(cmd)}")
-        
-        # 执行FFmpeg命令
-        result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8')
-        
-        if result.returncode == 0:
-            mode_text = "硬字幕烧录" if hard_subtitle else "软字幕嵌入"
-            print(f"✅ {mode_text}成功: {output_file}")
-            return True
-        else:
-            mode_text = "硬字幕烧录" if hard_subtitle else "软字幕嵌入"
-            print(f"❌ {mode_text}失败:")
-            print(f"   错误代码: {result.returncode}")
-            print(f"   错误信息: {result.stderr}")
-            return False
             
-    except Exception as e:
-        print(f"❌ 字幕嵌入过程中发生错误: {str(e)}")
+            print(f"🚀 执行软字幕FFmpeg命令: {' '.join(cmd)}")
+            
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                errors='replace'
+            )
+            
+            if result.returncode == 0 and os.path.exists(temp_output) and os.path.getsize(temp_output) > 0:
+                # 将临时输出复制到最终路径
+                shutil.copy2(temp_output, output_file)
+                print(f"✅ 软字幕嵌入成功: {output_file}")
+                try:
+                    os.remove(temp_output)
+                except:
+                    pass
+                return True
+            else:
+                print(f"❌ 软字幕嵌入失败:")
+                print(f"   错误代码: {result.returncode}")
+                print(f"   错误信息: {result.stderr}")
+                return False
+
+    except Exception as global_e:
+        print(f"❌ 严重错误: {global_e}")
+        import traceback
+        traceback.print_exc()
         return False
     finally:
         # 清理临时文件
         cleanup_temp_files(temp_subtitle_dir)
         cleanup_temp_files(temp_video_dir)
+        if ass_temp_dir:
+            cleanup_temp_files(ass_temp_dir)
 
 def run_with_bilingual_subtitle(video_file, original_subtitle, translated_subtitle, output_file, original_lang="eng", translated_lang="chi"):
     """
@@ -382,7 +560,7 @@ def run_with_bilingual_subtitle(video_file, original_subtitle, translated_subtit
         
         # 双语字幕嵌入 - 使用软字幕方式，支持播放器切换
         cmd = [
-            'ffmpeg', '-y',
+            FFMPEG_CMD, '-y',
             '-i', temp_video,
             '-i', temp_original,     # 原始字幕
             '-i', temp_translated,   # 翻译字幕
@@ -444,7 +622,7 @@ def run_with_bilingual_subtitle(video_file, original_subtitle, translated_subtit
 #                                'output_bilingual.mp4', original_lang="eng", translated_lang="chi")
 
 def translate_subtitle_content(subtitle_content, conversion_type):
-    """翻译字幕内容"""
+    """翻译字幕内容 - 改进版：将断句合并为完整句子翻译，提高翻译准确性"""
     try:
         # 导入翻译函数
         from Baidu_Text_transAPI import translate
@@ -461,38 +639,103 @@ def translate_subtitle_content(subtitle_content, conversion_type):
         if conversion_type == "中文转英文":
             from_lang = 'zh'
             to_lang = 'en'
+            sentence_end_pattern = r'[。！？]'
         elif conversion_type == "英文转中文":
             from_lang = 'en' 
             to_lang = 'zh'
+            sentence_end_pattern = r'[.!?]'
         else:
             return subtitle_content  # 不需要翻译
         
-        translated_lines = []
+        # ====== 步骤1: 将连续字幕分组为完整句子 ======
+        sentence_groups = []  # [(start_idx, end_idx, combined_text, time_ranges)]
+        current_group_start = 0
+        current_text = ""
+        current_time_ranges = []
         
         for i, (index, start_time, end_time, text) in enumerate(matches):
-            # 清理文本
             clean_text = text.strip().replace('\n', ' ')
+            current_text += " " + clean_text if current_text else clean_text
+            current_time_ranges.append((index, start_time, end_time, clean_text))
             
-            if clean_text:
-                # 翻译文本
+            # 检查是否是句子结尾
+            if re.search(sentence_end_pattern + r'\s*$', clean_text):
+                # 句子结束，保存当前组
+                sentence_groups.append({
+                    'start_idx': current_group_start,
+                    'end_idx': i,
+                    'combined_text': current_text.strip(),
+                    'entries': current_time_ranges
+                })
+                current_group_start = i + 1
+                current_text = ""
+                current_time_ranges = []
+        
+        # 处理最后一个未完成的句子
+        if current_text:
+            sentence_groups.append({
+                'start_idx': current_group_start,
+                'end_idx': len(matches) - 1,
+                'combined_text': current_text.strip(),
+                'entries': current_time_ranges
+            })
+        
+        # ====== 步骤2: 翻译每个句子组 ======
+        translated_lines = []
+        
+        for group in sentence_groups:
+            combined_text = group['combined_text']
+            entries = group['entries']
+            
+            if combined_text:
                 try:
-                    translated_text = translate(clean_text, from_lang, to_lang)
-                    if not translated_text:
-                        translated_text = clean_text  # 翻译失败时保留原文
+                    # 整句翻译
+                    translated_sentence = translate(combined_text, from_lang, to_lang)
+                    if not translated_sentence:
+                        translated_sentence = combined_text
                 except Exception as e:
-                    print(f"翻译第{i+1}行失败: {e}")
-                    translated_text = clean_text
+                    print(f"翻译句子失败: {e}")
+                    translated_sentence = combined_text
+                
+                # ====== 步骤3: 按字符比例切分翻译结果到各个字幕段 ======
+                if len(entries) == 1:
+                    # 只有一个条目，直接使用翻译结果
+                    idx, start, end, _ = entries[0]
+                    translated_entry = f"{idx}\n{start} --> {end}\n{translated_sentence}\n"
+                    translated_lines.append(translated_entry)
+                else:
+                    # 多个条目，按原文字符比例切分
+                    total_chars = sum(len(e[3]) for e in entries)
+                    translated_chars = list(translated_sentence)
+                    trans_len = len(translated_chars)
+                    
+                    char_cursor = 0
+                    for j, (idx, start, end, orig_text) in enumerate(entries):
+                        orig_ratio = len(orig_text) / total_chars if total_chars > 0 else 1/len(entries)
+                        
+                        if j == len(entries) - 1:
+                            # 最后一段，使用所有剩余字符
+                            segment_text = ''.join(translated_chars[char_cursor:])
+                        else:
+                            # 按比例切分
+                            segment_len = max(1, int(trans_len * orig_ratio))
+                            segment_text = ''.join(translated_chars[char_cursor:char_cursor + segment_len])
+                            char_cursor += segment_len
+                        
+                        translated_entry = f"{idx}\n{start} --> {end}\n{segment_text}\n"
+                        translated_lines.append(translated_entry)
             else:
-                translated_text = clean_text
-            
-            # 重构字幕条目
-            translated_entry = f"{index}\n{start_time} --> {end_time}\n{translated_text}\n"
-            translated_lines.append(translated_entry)
+                # 空文本，保留原结构
+                for idx, start, end, orig_text in entries:
+                    translated_entry = f"{idx}\n{start} --> {end}\n{orig_text}\n"
+                    translated_lines.append(translated_entry)
         
         return '\n'.join(translated_lines)
         
     except Exception as e:
         print(f"翻译字幕内容失败: {e}")
+        import traceback
+        traceback.print_exc()
         return subtitle_content  # 出错时返回原内容
 
 def create_bilingual_subtitle_file(original_subtitle_path, converted_subtitle_path, bilingual_subtitle_path, conversion_type):
@@ -587,7 +830,7 @@ def create_bilingual_subtitle_file(original_subtitle_path, converted_subtitle_pa
         traceback.print_exc()
         return False
 
-def run_with_bilingual_subtitle_enhanced(video_file, original_subtitle_file, converted_subtitle_file, output_file, conversion_type, subtitle_mode="硬字幕（烧录到视频）"):
+def run_with_bilingual_subtitle_enhanced(video_file, original_subtitle_file, converted_subtitle_file, output_file, conversion_type, subtitle_mode="硬字幕（烧录到视频）", style_options=None):
     """
     增强版双语字幕嵌入函数，整合字幕创建和视频嵌入
     
@@ -641,7 +884,7 @@ def run_with_bilingual_subtitle_enhanced(video_file, original_subtitle_file, con
         # 根据字幕模式选择嵌入方式
         if subtitle_mode == "硬字幕（烧录到视频）":
             # 硬字幕模式：将双语字幕烧录到视频
-            success = run(video_file, temp_bilingual_file, output_file, hard_subtitle=True)
+            success = run(video_file, temp_bilingual_file, output_file, hard_subtitle=True, style_options=style_options)
         else:
             # 软字幕模式：如果有两个独立字幕文件，使用双轨道方式
             if converted_subtitle_file and os.path.exists(converted_subtitle_file):

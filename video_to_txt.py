@@ -63,6 +63,9 @@ MAX_SEGMENT_LENGTH = {
     'default': 50     # 默认50字符
 }
 
+# 超过该静默时长（毫秒）则强制断开，保留原音频停顿，避免后续合成被拉长
+HARD_SPLIT_SILENCE_MS = 2000
+
 def is_sentence_boundary(text):
     """
     判断是否是句子结尾（优化3：语义断句检测）
@@ -182,18 +185,30 @@ def run(video_path, save_path='./', output_filename=None):
                 if isinstance(value, str):
                     d[key] = value.strip()
 
-        # 合并短句子为完整句子，提高翻译质量
-        merged_segments = merge_short_segments(data_list)
+        # 按开始时间排序，避免时间轴乱序引发ASS生成报错
+        data_list = sorted(data_list, key=lambda x: int(x.get("bg", 0)))
+
+        # 合并短句子为完整句子，提高翻译质量，并尊重原音频的长间隔
+        merged_segments = merge_short_segments(data_list, max_gap_for_merge_ms=HARD_SPLIT_SILENCE_MS)
+        # merged_segments = data_list
         
         # 生成SRT格式字幕
         myword = ""
         flag_num = 0
         
         for item in merged_segments:
-            flag_num += 1
             try:
-                bg = get_format_time(int(item["bg"]))
-                ed = get_format_time(int(item["ed"]))
+                raw_bg = int(item["bg"])
+                raw_ed = int(item["ed"])
+
+                # 跳过无效或反向时间轴，避免ASS转换报错
+                if raw_ed <= raw_bg:
+                    print(f"跳过无效时间片段: start={raw_bg}, end={raw_ed}")
+                    continue
+
+                flag_num += 1
+                bg = get_format_time(raw_bg)
+                ed = get_format_time(raw_ed)
                 real_word = item["onebest"]
                 
                 # 格式化SRT条目
@@ -230,8 +245,12 @@ def run(video_path, save_path='./', output_filename=None):
         print(f"语音识别失败: {e}")
         raise
 
-def merge_short_segments(data_list):
-    """合并短句子为完整句子，提高翻译质量（优化3：智能语义断句）"""
+def merge_short_segments(data_list, max_gap_for_merge_ms=HARD_SPLIT_SILENCE_MS):
+    """合并短句子为完整句子，提高翻译质量（优化3：智能语义断句）
+    
+    增强：遇到超过max_gap_for_merge_ms的长静默时强制断开，保留原音频间隔，
+    避免后续TTS合成时整段被拉长。
+    """
     if not data_list:
         return data_list
     
@@ -258,6 +277,17 @@ def merge_short_segments(data_list):
         else:
             # 检查是否应该合并
             time_gap = int(item['bg']) - int(current_segment['ed'])
+
+            # 大间隔直接断开，确保保留原始静默
+            if time_gap >= max_gap_for_merge_ms:
+                merged_segments.append(current_segment)
+                current_segment = {
+                    'bg': item['bg'],
+                    'ed': item['ed'],
+                    'onebest': text
+                }
+                continue
+
             current_text = current_segment['onebest']
             
             # ============ 优化3: 智能合并判断 ============
@@ -266,11 +296,11 @@ def merge_short_segments(data_list):
             max_len = MAX_SEGMENT_LENGTH['chinese'] if is_chinese else MAX_SEGMENT_LENGTH['english']
             
             # 改进的合并条件：
-            # 1. 时间间隔小于2秒
+            # 1. 时间间隔小于max_gap_for_merge_ms（尊重原音频停顿）
             # 2. 当前段落长度未达到语言相关的最大值
             # 3. 当前段落不是句子结尾（使用is_sentence_boundary判断）
             should_merge = (
-                time_gap < 2000 and  # 2秒内
+                0 <= time_gap < max_gap_for_merge_ms and  # 仅在较短间隔内合并
                 len(current_text) < max_len and  # 长度未超限（根据语言）
                 not is_sentence_boundary(current_text)  # 不是句子边界（语义检测）
             )
