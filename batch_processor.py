@@ -242,6 +242,7 @@ class BatchProcessThread(QThread):
     subtitle_generated = pyqtSignal(str, str, str)  # (file_path, subtitle_type, content)
     step_progress = pyqtSignal(str, str)  # (step_name, detail_message)
     review_requested = pyqtSignal(str, str, str)  # (file_path, subtitle_file, content)
+    file_progress = pyqtSignal(int)  # 当前文件的处理进度 (0-100)
     
     def __init__(self, file_list, output_dir, file_configs=None, global_config=None, concurrent_count=1, manual_subtitles=None):
         super().__init__()
@@ -252,6 +253,35 @@ class BatchProcessThread(QThread):
         self.concurrent_count = max(1, min(4, concurrent_count))  # 限制在1-4之间
         self.manual_subtitles = manual_subtitles or {}  # 手动关联的字幕 {video_path: subtitle_path}
         self.is_running = True
+        
+        # 每个文件的审核状态追踪
+        self.files_waiting_review = {}  # {file_path: True/False} - 是否正在等待审核
+        self.files_review_content = {}  # {file_path: edited_content} - 审核后的编辑内容
+        self.review_events = {}  # {file_path: threading.Event()} - 每个文件的审核事件
+        
+        # 进度追踪（线程安全）
+        self._current_file_index = 0
+        self._total_files = len(file_list)
+        self._file_progress = {}  # {file_path: progress_percent}
+        import threading
+        self._progress_lock = threading.Lock()
+    
+    def _emit_progress(self, file_percent, file_path=None):
+        """发送当前文件进度和计算总体进度（线程安全）"""
+        self.file_progress.emit(file_percent)
+        
+        with self._progress_lock:
+            # 更新该文件的进度
+            if file_path:
+                self._file_progress[file_path] = file_percent
+            else:
+                # 如果没有指定文件，使用当前文件索引计算
+                self._file_progress[self._current_file_index] = file_percent
+            
+            # 计算总体进度：所有文件进度之和 / (文件数 * 100) * 100
+            total_progress = sum(self._file_progress.values())
+            overall = int(total_progress / max(self._total_files, 1))
+            self.progress.emit(overall)
         
     def detectLanguage(self, text):
         """检测文本语言（简化版）"""
@@ -353,6 +383,10 @@ class BatchProcessThread(QThread):
         if not self.is_running:
             return False, "处理已停止"
         
+        # 保存当前处理状态用于总体进度计算
+        self._current_file_index = index
+        self._total_files = total_files
+        
         # 获取该文件的配置
         if video_file in self.file_configs:
             config = self.file_configs[video_file]
@@ -361,7 +395,13 @@ class BatchProcessThread(QThread):
                 'voice_type': config['voice_type'],
                 'speed': config['speed'],
                 'volume': config['volume'],
-                'quality': config['quality']
+                'quality': config['quality'],
+                # 字幕嵌入相关配置
+                'subtitle_mode': config.get('subtitle_mode', '不嵌入字幕'),
+                'generate_bilingual': config.get('generate_bilingual', False),
+                'subtitle_style': config.get('subtitle_style'),
+                'voice_type_cn': config.get('voice_type_cn', 'xiaoyan'),
+                'voice_type_en': config.get('voice_type_en', 'x4_EnUs_Laura_education'),
             }
         else:
             # 使用全局配置
@@ -370,7 +410,13 @@ class BatchProcessThread(QThread):
                 'voice_type': self.global_config['voice_type'],
                 'speed': self.global_config['speed'],
                 'volume': self.global_config['volume'],
-                'quality': self.global_config['quality']
+                'quality': self.global_config['quality'],
+                # 字幕嵌入相关配置
+                'subtitle_mode': self.global_config.get('subtitle_mode', '不嵌入字幕'),
+                'generate_bilingual': self.global_config.get('generate_bilingual', False),
+                'subtitle_style': self.global_config.get('subtitle_style'),
+                'voice_type_cn': self.global_config.get('voice_type_cn', 'xiaoyan'),
+                'voice_type_en': self.global_config.get('voice_type_en', 'x4_EnUs_Laura_education'),
             }
         
         self.current_file.emit(f"正在处理: {os.path.basename(video_file)} ({conversion_type}) [{index+1}/{total_files}]")
@@ -384,6 +430,9 @@ class BatchProcessThread(QThread):
 
     def process_single_file(self, video_file, output_dir, conversion_type, voice_params):
         """处理单个文件，支持单独配置"""
+        # 保存当前处理的文件路径，用于进度追踪
+        self._current_video_file = video_file
+        
         try:
             if not self.is_running:
                 return False, "处理已停止"
@@ -398,8 +447,9 @@ class BatchProcessThread(QThread):
             file_output_dir = os.path.join(output_dir, base_name)
             os.makedirs(file_output_dir, exist_ok=True)
             
-            # 1. 提取音频
-            self.step_progress.emit("步骤 1/5", f"正在提取音频: {file_name}")
+            # 1. 提取音频 (5%)
+            self.step_progress.emit("步骤 1/6", f"正在提取音频: {file_name}")
+            self._emit_progress(5, video_file)
             import generateWav
             
             # 生成带有文件名的音频文件名
@@ -411,6 +461,8 @@ class BatchProcessThread(QThread):
             if not wav_path or not os.path.exists(wav_path):
                 return False, "音频提取失败 - 请检查视频文件是否包含音频轨道"
             
+            self._emit_progress(10, video_file)  # 音频提取完成
+            
             # 2. 语音识别 (或使用外部字幕)
             
             # 检查是否有手动关联的外部字幕
@@ -421,7 +473,7 @@ class BatchProcessThread(QThread):
             subtitle_file = os.path.join(file_output_dir, subtitle_filename)
             
             if external_subtitle and os.path.exists(external_subtitle):
-                self.step_progress.emit("步骤 2/3", f"正在加载外部字幕: {os.path.basename(external_subtitle)}")
+                self.step_progress.emit("步骤 2/6", f"正在加载外部字幕: {os.path.basename(external_subtitle)}")
                 print(f"使用外部字幕: {external_subtitle}")
                 
                 try:
@@ -431,16 +483,19 @@ class BatchProcessThread(QThread):
                 except Exception as e:
                     print(f"复制外部字幕失败: {e}")
                     # 如果复制失败，回退到语音识别
-                    self.step_progress.emit("步骤 2/3", f"加载外部字幕失败，开始语音识别...")
+                    self.step_progress.emit("步骤 2/6", f"加载外部字幕失败，开始语音识别...")
                     import video_to_txt
                     subtitle_file = video_to_txt.run(wav_path, file_output_dir, subtitle_filename)
             else:
-                self.step_progress.emit("步骤 2/3", f"正在识别语音，需要较长时间...")
+                self.step_progress.emit("步骤 2/6", f"正在识别语音，需要较长时间...")
+                self._emit_progress(15, video_file)
                 import video_to_txt
                 subtitle_file = video_to_txt.run(wav_path, file_output_dir, subtitle_filename)
             
             if not subtitle_file or not os.path.exists(subtitle_file):
                 return False, "语音识别失败 - 请检查API配置或音频质量"
+            
+            self._emit_progress(35, video_file)  # 语音识别完成
             
             # 读取并发送原始字幕
             try:
@@ -448,11 +503,48 @@ class BatchProcessThread(QThread):
                     subtitle_content = f.read()
                 self.subtitle_generated.emit(video_file, "original", subtitle_content)
                 print(f"已发送原始字幕: {len(subtitle_content)} 字符")
+                
+                # ======= 审核暂停逻辑 =======
+                # 创建该文件的审核事件
+                import threading
+                review_event = threading.Event()
+                self.review_events[video_file] = review_event
+                self.files_waiting_review[video_file] = True
+                
+                # 发送审核请求信号
+                self.review_requested.emit(video_file, subtitle_file, subtitle_content)
+                self.step_progress.emit("⏸️ 等待审核", f"请检查字幕后点击确认: {file_name}")
+                print(f"⏸️ 等待用户审核字幕: {file_name}")
+                
+                # 阻塞等待用户确认（不影响其他线程）
+                while self.files_waiting_review.get(video_file, False) and self.is_running:
+                    review_event.wait(timeout=0.2)  # 非阻塞式等待，200ms轮询
+                    review_event.clear()  # 清除事件以便下次等待
+                
+                if not self.is_running:
+                    return False, "处理已停止"
+                
+                # 检查是否有编辑后的内容
+                if video_file in self.files_review_content:
+                    edited_content = self.files_review_content.pop(video_file)
+                    # 将编辑后的内容写回字幕文件
+                    with open(subtitle_file, 'w', encoding='utf-8') as f:
+                        f.write(edited_content)
+                    subtitle_content = edited_content
+                    print(f"✅ 已应用用户编辑的字幕: {file_name}")
+                else:
+                    print(f"▶️ 字幕审核完成，继续处理: {file_name}")
+                
+                # 清理审核状态
+                self.review_events.pop(video_file, None)
+                # ======= 审核暂停逻辑结束 =======
+                
             except Exception as e:
                 print(f"读取字幕文件失败: {e}")
             
             # 3. 语音合成（包含智能转换和翻译处理）
-            self.step_progress.emit("步骤 3/3", f"正在分析语言并进行语音合成: {conversion_type}")
+            self.step_progress.emit("步骤 3/6", f"正在分析语言并进行语音合成: {conversion_type}")
+            self._emit_progress(40, video_file)
             actual_conversion_type = conversion_type
             if conversion_type == "智能转换":
                 # 检测语言
@@ -480,7 +572,7 @@ class BatchProcessThread(QThread):
                     voice_params['voice_type'] = voice_type
                     print(f"🧠 智能转换：检测到 {detected_lang} -> {actual_conversion_type}，选择发音人：{voice_type}")
                 
-                self.step_progress.emit("步骤 3/3", f"智能检测为: {detected_lang} -> {actual_conversion_type}，发音人：{voice_params.get('voice_type', 'xiaoyan')}")
+                self.step_progress.emit("步骤 3/6", f"智能检测为: {detected_lang} -> {actual_conversion_type}，发音人：{voice_params.get('voice_type', 'xiaoyan')}")
             
             # 语音合成
             type_map = {
@@ -525,7 +617,7 @@ class BatchProcessThread(QThread):
                 synthesis = UnifiedSpeechSynthesis()
                 
                 def progress_callback(progress, message):
-                    self.step_progress.emit("步骤 3/3", f"{message} ({progress}%)")
+                    self.step_progress.emit("步骤 4/6", f"{message} ({progress}%)")
                 
                 print(f"🔧 调用unified_speech_synthesis.process_video:")
                 print(f"   video_file: {video_file}")
@@ -571,7 +663,7 @@ class BatchProcessThread(QThread):
                     # 如果没有找到，手动生成转换后字幕作为备用
                     if not translated_found:
                         try:
-                            self.step_progress.emit("步骤 3/3", "生成转换后字幕...")
+                            self.step_progress.emit("步骤 4/6", "生成转换后字幕...")
                             translated_content = self._translate_subtitle_content(
                                 subtitle_content, actual_conversion_type
                             )
@@ -587,7 +679,7 @@ class BatchProcessThread(QThread):
                 # 即使处理失败，也尝试发送转换后字幕
                 if actual_conversion_type in ["中文转英文", "英文转中文"]:
                     try:
-                        self.step_progress.emit("步骤 3/3", "处理失败但尝试生成转换后字幕...")
+                        self.step_progress.emit("步骤 4/6", "处理失败但尝试生成转换后字幕...")
                         translated_content = self._translate_subtitle_content(
                             subtitle_content, actual_conversion_type
                         )
@@ -600,7 +692,8 @@ class BatchProcessThread(QThread):
             
             # 4. 字幕嵌入处理
             if generated_video_path and os.path.exists(generated_video_path):
-                self.step_progress.emit("步骤 4/6", "正在嵌入字幕到视频...")
+                self.step_progress.emit("步骤 5/6", "正在嵌入字幕到视频...")
+                self._emit_progress(75, video_file)
                 
                 # 检查是否需要嵌入字幕
                 subtitle_mode = voice_params.get('subtitle_mode', '不嵌入字幕')
@@ -616,7 +709,8 @@ class BatchProcessThread(QThread):
                         
                         # 检查是否需要双语字幕
                         if generate_bilingual and actual_conversion_type in ["中文转英文", "英文转中文"]:
-                            self.step_progress.emit("步骤 5/6", "正在生成双语字幕...")
+                            self.step_progress.emit("步骤 6/6", "正在生成双语字幕...")
+                            self._emit_progress(85, video_file)
                             
                             # 创建双语字幕文件
                             bilingual_subtitle_path = self._create_bilingual_subtitle(
@@ -648,7 +742,7 @@ class BatchProcessThread(QThread):
                                         bilingual_subtitle_path, 
                                         subtitled_video_path, 
                                         hard_subtitle=False,
-                                        style_options=voice_params.get('subtitle_style')
+                                        style_options=self.voice_params.get('subtitle_style') if hasattr(self, 'voice_params') and self.voice_params else None
                                     )
                                 
                                 if success and os.path.exists(subtitled_video_path):
@@ -661,7 +755,7 @@ class BatchProcessThread(QThread):
                         
                         else:
                             # 单语字幕嵌入
-                            self.step_progress.emit("步骤 5/6", "正在嵌入单语字幕...")
+                            self.step_progress.emit("步骤 6/6", "正在嵌入单语字幕...")
                             
                             # 选择要嵌入的字幕（优先使用转换后字幕）
                             subtitle_to_embed = original_subtitle
@@ -722,6 +816,7 @@ class BatchProcessThread(QThread):
                 file_size = os.path.getsize(final_output) / (1024 * 1024)
                 success_msg = f"处理成功 ({actual_conversion_type}) - {file_size:.1f}MB"
                 print(f"✅ {success_msg}: {final_output}")
+                self._emit_progress(100, video_file)  # 文件处理完成
                 return True, success_msg
             else:
                 return False, f"输出文件未生成: {final_output}"
@@ -741,6 +836,29 @@ class BatchProcessThread(QThread):
     def stop_processing(self):
         """停止处理"""
         self.is_running = False
+        # 唤醒所有等待审核的事件，让它们可以检查is_running并退出
+        for event in self.review_events.values():
+            event.set()
+    
+    def continue_file_review(self, file_path, edited_content=None):
+        """用户确认某个文件的字幕审核后继续处理
+        
+        Args:
+            file_path: 视频文件路径
+            edited_content: 用户编辑后的字幕内容（可选）
+        """
+        print(f"▶️ 用户确认字幕审核: {os.path.basename(file_path)}")
+        
+        # 保存编辑后的内容
+        if edited_content:
+            self.files_review_content[file_path] = edited_content
+        
+        # 标记该文件审核完成
+        self.files_waiting_review[file_path] = False
+        
+        # 唤醒等待的事件
+        if file_path in self.review_events:
+            self.review_events[file_path].set()
 
     def _check_pause_state(self):
         """检查暂停状态"""
@@ -789,8 +907,8 @@ class BatchProcessThread(QThread):
                 else:
                     translated_text = clean_text
                 
-                # 重构字幕条目
-                translated_entry = f"{index}\n{start_time} --> {end_time}\n{translated_text}\n"
+                # 重构字幕条目 - 使用连续序号 (i+1) 而非原始序号
+                translated_entry = f"{i+1}\n{start_time} --> {end_time}\n{translated_text}\n"
                 translated_lines.append(translated_entry)
             
             return '\n'.join(translated_lines)
@@ -828,7 +946,7 @@ class BatchProcessThread(QThread):
             # 创建双语字幕
             bilingual_entries = []
             
-            for orig_match, trans_match in zip(original_matches, translated_matches):
+            for idx, (orig_match, trans_match) in enumerate(zip(original_matches, translated_matches), start=1):
                 orig_index, orig_start, orig_end, orig_text = orig_match
                 trans_index, trans_start, trans_end, trans_text = trans_match
                 
@@ -845,8 +963,8 @@ class BatchProcessThread(QThread):
                 else:
                     bilingual_text = orig_text
                     
-                # 构建双语SRT条目
-                entry = f"{orig_index}\n{orig_start} --> {orig_end}\n{bilingual_text}\n"
+                # 构建双语SRT条目 - 使用连续序号
+                entry = f"{idx}\n{orig_start} --> {orig_end}\n{bilingual_text}\n"
                 bilingual_entries.append(entry)
             
             # 保存双语字幕文件
@@ -893,21 +1011,21 @@ class BatchProcessDialog(QDialog):
         
         # ============ 优化7: 心跳动画 ============
         self.heartbeat_worker = None  # 心跳线程
+        
+        # ============ 字幕审核状态追踪 ============
+        self.pending_review_files = {}  # {file_path: {'subtitle_file': str, 'content': str}}
 
         self.setupUi()
         
     def setupUi(self):
         self.setWindowTitle("批量视频处理")
         self.setModal(True)
+        # 【新增】添加最大化按钮到标题栏
+        self.setWindowFlags(self.windowFlags() | Qt.WindowMaximizeButtonHint | Qt.WindowMinimizeButtonHint)
         # 【修复】减小窗口高度，防止超出屏幕
         self.resize(1000, 700)  # 调整窗口大小，确保在标准屏幕上完整显示
         
         layout = QVBoxLayout(self)
-        # 【修复】减小间距和边距，节省垂直空间
-        # layout.setSpacing(12)  # 减小间距
-        # layout.setContentsMargins(15, 15, 15, 15)  # 减小边距
-        
-        # 移除顶部标题栏（根据需求精简界面高度）
         
         # 【优化】使用 QSplitter 替换固定的水平布局，实现灵活的左右分割
         main_content_splitter = QSplitter(Qt.Horizontal)
@@ -1495,6 +1613,18 @@ class BatchProcessDialog(QDialog):
 
         font_label = QLabel("字体:")
         self.subtitle_font_combo = QFontComboBox()
+        # 只显示可缩放字体，排除位图字体
+        self.subtitle_font_combo.setFontFilters(QFontComboBox.ScalableFonts)
+        # 设置默认字体为微软雅黑
+        default_font = QFont("Microsoft YaHei")
+        if QFontInfo(default_font).family() == "Microsoft YaHei":
+            self.subtitle_font_combo.setCurrentFont(default_font)
+        else:
+            for fallback in ["SimHei", "SimSun", "Arial"]:
+                fallback_font = QFont(fallback)
+                if QFontInfo(fallback_font).family() == fallback:
+                    self.subtitle_font_combo.setCurrentFont(fallback_font)
+                    break
 
         size_label = QLabel("字号:")
         self.subtitle_font_size = QSpinBox()
@@ -1692,6 +1822,25 @@ class BatchProcessDialog(QDialog):
         
         subtitle_buttons_layout.addWidget(self.clear_subtitles_btn)
         subtitle_buttons_layout.addWidget(self.export_subtitle_btn)
+        
+        # 审核确认按钮 - 只有在等待审核时才显示
+        self.confirm_review_btn = QPushButton("✓ 确认并继续")
+        self.confirm_review_btn.setStyleSheet("""
+            QPushButton { 
+                background-color: #4CAF50; 
+                color: white; 
+                font-weight: bold; 
+                padding: 5px 15px;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+        """)
+        self.confirm_review_btn.clicked.connect(self._confirmCurrentReview)
+        self.confirm_review_btn.setVisible(False)
+        subtitle_buttons_layout.addWidget(self.confirm_review_btn)
+        
         subtitle_buttons_layout.addStretch()
         
         subtitle_layout.addLayout(subtitle_file_layout)
@@ -1979,59 +2128,120 @@ class BatchProcessDialog(QDialog):
             painter = QPainter(pix)
             painter.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
 
-            # 根据双语字幕选项决定示例文本
-            if hasattr(self, 'bilingual_checkbox') and self.bilingual_checkbox.isChecked():
-                text = "示例字幕 • Sample Subtitle"
-            else:
-                text = "示例字幕"
+            # 检查是否启用双语字幕
+            is_bilingual = hasattr(self, 'bilingual_checkbox') and self.bilingual_checkbox.isChecked()
+            
             family = self.subtitle_font_combo.currentFont().family() if hasattr(self, 'subtitle_font_combo') else 'Sans'
             size = self.subtitle_font_size.value() if hasattr(self, 'subtitle_font_size') else 20
             painter.setFont(QFont(family, size))
 
             metrics = painter.fontMetrics()
-            text_width = metrics.horizontalAdvance(text) if hasattr(metrics, 'horizontalAdvance') else metrics.width(text)
-            text_height = metrics.ascent()
-
-            margin_x = 24
-            margin_y = 24
-
+            line_height = metrics.height()  # 单行高度
+            
             font_color = self.subtitle_font_color_btn.property('pickedColor') if hasattr(self, 'subtitle_font_color_btn') else '#FFFFFF'
             outline_color = self.subtitle_outline_color_btn.property('pickedColor') if hasattr(self, 'subtitle_outline_color_btn') else '#000000'
             outline_width = int(self.subtitle_outline_width.value()) if hasattr(self, 'subtitle_outline_width') else 1
             position = self.subtitle_position_combo.currentText() if hasattr(self, 'subtitle_position_combo') else '底部居中'
 
-            def compute_xy(pos):
-                if pos == '顶部居中':
-                    return ((base_width - text_width) // 2, margin_y + text_height)
-                if pos == '中部居中':
-                    return ((base_width - text_width) // 2, base_height // 2)
-                if pos == '左下':
-                    return (margin_x, base_height - margin_y)
-                if pos == '右下':
-                    return (base_width - text_width - margin_x, base_height - margin_y)
-                if pos == '左上':
-                    return (margin_x, margin_y + text_height)
-                if pos == '右上':
-                    return (base_width - text_width - margin_x, margin_y + text_height)
-                if pos == '左中':
-                    return (margin_x, base_height // 2)
-                if pos == '右中':
-                    return (base_width - text_width - margin_x, base_height // 2)
-                return ((base_width - text_width) // 2, base_height - margin_y)
+            margin_x = 24
+            margin_y = 24
+            line_spacing = 4  # 两行之间的间距
 
-            x, y = compute_xy(position)
+            if is_bilingual:
+                # 双语字幕：两行分别显示
+                text_line1 = "示例字幕"
+                text_line2 = "Sample Subtitle"
+                
+                text_width1 = metrics.horizontalAdvance(text_line1) if hasattr(metrics, 'horizontalAdvance') else metrics.width(text_line1)
+                text_width2 = metrics.horizontalAdvance(text_line2) if hasattr(metrics, 'horizontalAdvance') else metrics.width(text_line2)
+                max_text_width = max(text_width1, text_width2)
+                total_height = line_height * 2 + line_spacing
+                
+                # 计算双行文本的位置
+                def compute_bilingual_xy(pos):
+                    if pos == '顶部居中':
+                        y1 = margin_y + metrics.ascent()
+                        return ((base_width - text_width1) // 2, y1, (base_width - text_width2) // 2, y1 + line_height + line_spacing)
+                    if pos == '中部居中':
+                        y1 = (base_height - total_height) // 2 + metrics.ascent()
+                        return ((base_width - text_width1) // 2, y1, (base_width - text_width2) // 2, y1 + line_height + line_spacing)
+                    if pos == '左下':
+                        y1 = base_height - margin_y - line_height - line_spacing
+                        return (margin_x, y1, margin_x, y1 + line_height + line_spacing)
+                    if pos == '右下':
+                        y1 = base_height - margin_y - line_height - line_spacing
+                        return (base_width - text_width1 - margin_x, y1, base_width - text_width2 - margin_x, y1 + line_height + line_spacing)
+                    if pos == '左上':
+                        y1 = margin_y + metrics.ascent()
+                        return (margin_x, y1, margin_x, y1 + line_height + line_spacing)
+                    if pos == '右上':
+                        y1 = margin_y + metrics.ascent()
+                        return (base_width - text_width1 - margin_x, y1, base_width - text_width2 - margin_x, y1 + line_height + line_spacing)
+                    if pos == '左中':
+                        y1 = (base_height - total_height) // 2 + metrics.ascent()
+                        return (margin_x, y1, margin_x, y1 + line_height + line_spacing)
+                    if pos == '右中':
+                        y1 = (base_height - total_height) // 2 + metrics.ascent()
+                        return (base_width - text_width1 - margin_x, y1, base_width - text_width2 - margin_x, y1 + line_height + line_spacing)
+                    # 默认：底部居中
+                    y1 = base_height - margin_y - line_height - line_spacing
+                    return ((base_width - text_width1) // 2, y1, (base_width - text_width2) // 2, y1 + line_height + line_spacing)
 
-            outline_width = max(0, outline_width)
-            if outline_width:
-                painter.setPen(QColor(outline_color or '#000000'))
-                for dx in range(-outline_width, outline_width + 1):
-                    for dy in range(-outline_width, outline_width + 1):
-                        if dx == 0 and dy == 0:
-                            continue
-                        painter.drawText(x + dx, y + dy, text)
+                x1, y1, x2, y2 = compute_bilingual_xy(position)
+                
+                # 绘制描边和文字 - 第一行
+                outline_width = max(0, outline_width)
+                if outline_width:
+                    painter.setPen(QColor(outline_color or '#000000'))
+                    for dx in range(-outline_width, outline_width + 1):
+                        for dy in range(-outline_width, outline_width + 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            painter.drawText(x1 + dx, y1 + dy, text_line1)
+                            painter.drawText(x2 + dx, y2 + dy, text_line2)
 
-            painter.setPen(QColor(font_color or '#FFFFFF'))
-            painter.drawText(x, y, text)
+                painter.setPen(QColor(font_color or '#FFFFFF'))
+                painter.drawText(x1, y1, text_line1)
+                painter.drawText(x2, y2, text_line2)
+            else:
+                # 单语字幕
+                text = "示例字幕"
+                text_width = metrics.horizontalAdvance(text) if hasattr(metrics, 'horizontalAdvance') else metrics.width(text)
+                text_height = metrics.ascent()
+
+                def compute_xy(pos):
+                    if pos == '顶部居中':
+                        return ((base_width - text_width) // 2, margin_y + text_height)
+                    if pos == '中部居中':
+                        return ((base_width - text_width) // 2, base_height // 2)
+                    if pos == '左下':
+                        return (margin_x, base_height - margin_y)
+                    if pos == '右下':
+                        return (base_width - text_width - margin_x, base_height - margin_y)
+                    if pos == '左上':
+                        return (margin_x, margin_y + text_height)
+                    if pos == '右上':
+                        return (base_width - text_width - margin_x, margin_y + text_height)
+                    if pos == '左中':
+                        return (margin_x, base_height // 2)
+                    if pos == '右中':
+                        return (base_width - text_width - margin_x, base_height // 2)
+                    return ((base_width - text_width) // 2, base_height - margin_y)
+
+                x, y = compute_xy(position)
+
+                outline_width = max(0, outline_width)
+                if outline_width:
+                    painter.setPen(QColor(outline_color or '#000000'))
+                    for dx in range(-outline_width, outline_width + 1):
+                        for dy in range(-outline_width, outline_width + 1):
+                            if dx == 0 and dy == 0:
+                                continue
+                            painter.drawText(x + dx, y + dy, text)
+
+                painter.setPen(QColor(font_color or '#FFFFFF'))
+                painter.drawText(x, y, text)
+            
             painter.end()
 
             target_size = label.size()
@@ -2163,18 +2373,18 @@ class BatchProcessDialog(QDialog):
                 conversion_type = self.conversion_combo.currentText()
                 
                 # 根据转换类型选择对应的发音人
-            if conversion_type in ["英文转英文", "中文转英文"]:
-                voice_type = self.voice_combo_en.currentText().split(' (')[0]
-            elif conversion_type in ["中文转中文", "英文转中文"]:
-                voice_type = self.voice_combo_cn.currentText().split(' (')[0]
-            else:  # 智能转换，传递两种发音人，让ProcessThread动态选择
-                voice_type = "auto_detect"  # 特殊标记，表示需要动态选择
+                if conversion_type in ["英文转英文", "中文转英文"]:
+                    voice_type = self.voice_combo_en.currentText().split(' (')[0]
+                elif conversion_type in ["中文转中文", "英文转中文"]:
+                    voice_type = self.voice_combo_cn.currentText().split(' (')[0]
+                else:  # 智能转换，传递两种发音人，让ProcessThread动态选择
+                    voice_type = "auto_detect"  # 特殊标记，表示需要动态选择
                 
                 speed = self.speed_slider.value()
                 volume = self.volume_slider.value()
                 quality = self.quality_combo.currentText()
-                subtitle_mode = self.subtitle_mode_combo.currentText()      # 新增：字幕嵌入模式
-                generate_bilingual = self.bilingual_checkbox.isChecked()   # 新增：双语字幕选项
+                subtitle_mode = self.subtitle_mode_combo.currentText()      # 字幕嵌入模式
+                generate_bilingual = self.bilingual_checkbox.isChecked()   # 双语字幕选项
                 
                 voice_params = {
                     'voice_type': voice_type,
@@ -2183,8 +2393,8 @@ class BatchProcessDialog(QDialog):
                     'speed': speed,
                     'volume': volume,
                     'quality': quality,
-                    'subtitle_mode': subtitle_mode,          # 新增：字幕嵌入模式
-                    'generate_bilingual': generate_bilingual, # 新增：双语字幕选项
+                    'subtitle_mode': subtitle_mode,
+                    'generate_bilingual': generate_bilingual,
                     'subtitle_style': {
                         'font_family': self.subtitle_font_combo.currentFont().family(),
                         'font_size': self.subtitle_font_size.value(),
@@ -2252,9 +2462,14 @@ class BatchProcessDialog(QDialog):
             self.process_thread.all_completed.connect(self.onAllCompleted)
             self.process_thread.subtitle_generated.connect(self.updateSubtitleData)
             self.process_thread.step_progress.connect(self.updateStepProgress)
+            self.process_thread.review_requested.connect(self.onReviewRequested)  # 字幕审核请求
+            self.process_thread.file_progress.connect(self.updateCurrentFileProgress)  # 当前文件进度
         
         # 启动线程
             self.process_thread.start()
+            
+            # 记录批处理开始时间
+            self.batch_start_time = time.time()
             
         except Exception as e:
             QMessageBox.critical(self, "错误", f"启动批量处理失败: {str(e)}")
@@ -2339,6 +2554,92 @@ class BatchProcessDialog(QDialog):
         except Exception as e:
             print(f"文件完成处理失败: {e}")
     
+    def getVideoDuration(self, video_path):
+        """获取视频时长（秒）
+        
+        Args:
+            video_path: 视频文件路径
+            
+        Returns:
+            float: 视频时长（秒），失败返回 0
+        """
+        try:
+            import subprocess
+            import json
+            
+            # 方法1：使用 FFprobe 获取视频时长
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            ffprobe_paths = [
+                os.path.join(current_dir, 'ffmpeg', 'bin', 'ffprobe.exe'),
+                os.path.join(current_dir, 'ffprobe.exe'),
+                'ffprobe'  # 系统 PATH
+            ]
+            
+            ffprobe_path = None
+            for path in ffprobe_paths:
+                if os.path.exists(path) or path == 'ffprobe':
+                    ffprobe_path = path
+                    break
+            
+            if ffprobe_path:
+                cmd = [
+                    ffprobe_path, '-v', 'quiet',
+                    '-print_format', 'json',
+                    '-show_format',
+                    video_path
+                ]
+                
+                # 修复：添加 errors='replace' 避免编码错误
+                result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30)
+                if result.returncode == 0:
+                    data = json.loads(result.stdout)
+                    duration = float(data.get('format', {}).get('duration', 0))
+                    if duration > 0:
+                        return duration
+            
+        except Exception as e:
+            print(f"FFprobe获取视频时长失败: {e}")
+        
+        # 方法2：使用 MoviePy 作为备选
+        try:
+            from moviepy.editor import VideoFileClip
+            clip = VideoFileClip(video_path)
+            duration = clip.duration
+            clip.close()
+            return duration if duration > 0 else 0
+        except Exception as e:
+            print(f"MoviePy获取视频时长失败: {e}")
+        
+        return 0
+    
+    def formatDuration(self, seconds):
+        """格式化时长为可读字符串"""
+        if seconds <= 0:
+            return "未知"
+        
+        seconds = int(seconds)
+        if seconds < 60:
+            return f"{seconds}秒"
+        elif seconds < 3600:
+            minutes = seconds // 60
+            secs = seconds % 60
+            if secs > 0:
+                return f"{minutes}分{secs}秒"
+            else:
+                return f"{minutes}分钟"
+        else:
+            hours = seconds // 3600
+            minutes = (seconds % 3600) // 60
+            return f"{hours}小时{minutes}分钟"
+    
+    def getTotalVideoDuration(self):
+        """计算所有视频文件的总时长"""
+        total_duration = 0
+        for video_path in self.file_list:
+            duration = self.getVideoDuration(video_path)
+            total_duration += duration
+        return total_duration
+    
     def onAllCompleted(self):
         """所有文件处理完成"""
         try:
@@ -2346,6 +2647,23 @@ class BatchProcessDialog(QDialog):
             self.current_file_label.setText("当前文件: 全部完成")
             self.overall_progress.setValue(100)
             self.current_file_progress.setValue(100)
+            
+            # 计算处理耗时
+            elapsed_time = 0
+            elapsed_text = "未知"
+            if hasattr(self, 'batch_start_time'):
+                elapsed_time = time.time() - self.batch_start_time
+                elapsed_text = self.formatDuration(elapsed_time)
+            
+            # 计算视频总时长
+            total_video_duration = self.getTotalVideoDuration()
+            video_duration_text = self.formatDuration(total_video_duration)
+            
+            # 计算处理效率
+            efficiency_text = ""
+            if elapsed_time > 0 and total_video_duration > 0:
+                efficiency = total_video_duration / elapsed_time
+                efficiency_text = f"\n📊 处理效率: {efficiency:.1f}倍速"
             
             # 恢复控件状态
             self.start_btn.setEnabled(True)
@@ -2356,13 +2674,21 @@ class BatchProcessDialog(QDialog):
             self.clear_btn.setEnabled(True)
         
             # 显示完成对话框
-            QMessageBox.information(
-                self,
-                "处理完成",
-                f"批量处理已完成！\n处理了 {len(self.file_list)} 个文件。"
+            completion_msg = (
+                f"批量处理已完成！\n"
+                f"处理了 {len(self.file_list)} 个文件。\n\n"
+                f"🎬 视频总时长: {video_duration_text}\n"
+                f"⏱️ 总处理耗时: {elapsed_text}"
+                f"{efficiency_text}"
             )
+            QMessageBox.information(self, "处理完成", completion_msg)
+            
+            # 添加日志
+            self.addLog(f"✅ 批量处理完成 - 视频总时长: {video_duration_text}, 处理耗时: {elapsed_text}")
+            
         except Exception as e:
             print(f"完成处理失败: {e}")
+
     
     def stopBatchProcessing(self):
         """停止批量处理"""
@@ -2798,23 +3124,49 @@ class BatchProcessDialog(QDialog):
 
     def onFileSelectionChanged(self):
         """文件选择改变时的处理"""
-        if self.individual_config_radio.isChecked():
-            selected_items = self.file_list_widget.selectedItems()
-            if selected_items:
-                file_path = selected_items[0].data(Qt.UserRole)
-                if file_path:
-                    self.current_config_file_label.setText(f"配置文件: {os.path.basename(file_path)}")
+        selected_items = self.file_list_widget.selectedItems()
+        if selected_items:
+            file_path = selected_items[0].data(Qt.UserRole)
+            if file_path:
+                file_name = os.path.basename(file_path)
+                
+                # 更新当前文件显示标签
+                if hasattr(self, 'current_file_label'):
+                    # 检查文件是否正在处理中
+                    index = self.file_list.index(file_path) if file_path in self.file_list else -1
+                    total = len(self.file_list)
+                    if index >= 0:
+                        self.current_file_label.setText(f"当前文件: 查看 {file_name} [{index+1}/{total}]")
+                    else:
+                        self.current_file_label.setText(f"当前文件: {file_name}")
+                    
+                    # 更新当前文件进度条（如果有保存的进度）
+                    if hasattr(self, 'process_thread') and self.process_thread:
+                        with self.process_thread._progress_lock:
+                            file_progress = self.process_thread._file_progress.get(file_path, 0)
+                        self.current_file_progress.setValue(file_progress)
+                
+                # 更新字幕显示
+                if hasattr(self, 'subtitle_file_combo'):
+                    for i in range(self.subtitle_file_combo.count()):
+                        if self.subtitle_file_combo.itemText(i) == file_name:
+                            self.subtitle_file_combo.setCurrentIndex(i)
+                            break
+                
+                # 单独配置模式下的处理
+                if self.individual_config_radio.isChecked():
+                    self.current_config_file_label.setText(f"配置文件: {file_name}")
                     self.current_config_file_label.setVisible(True)
                     self.file_selection_label.setVisible(False)
                     # 加载该文件的配置
                     self.loadConfigForFile(file_path)
-                else:
-                    self.current_config_file_label.setVisible(False)
-                    self.file_selection_label.setVisible(True)
-            else:
-                self.current_config_file_label.setText("请选择一个文件进行配置")
-                self.current_config_file_label.setVisible(True)
-                self.file_selection_label.setVisible(False)
+                    return
+        
+        # 没有选中项时
+        if self.individual_config_radio.isChecked():
+            self.current_config_file_label.setText("请选择一个文件进行配置")
+            self.current_config_file_label.setVisible(True)
+            self.file_selection_label.setVisible(False)
 
     def viewAllConfigurations(self):
         """查看所有文件的配置 - 新增功能"""
@@ -3444,6 +3796,170 @@ class BatchProcessDialog(QDialog):
             base_status = current_status.split("...")[0] if "..." in current_status else current_status
             self.status_label.setText(f"{base_status}{message}")
 
+    # ============ 字幕审核相关方法 ============
+    
+    def onReviewRequested(self, file_path, subtitle_file, subtitle_content):
+        """处理字幕审核请求"""
+        try:
+            file_name = os.path.basename(file_path)
+            print(f"📝 收到审核请求: {file_name}")
+            
+            # 存储待审核内容
+            self.pending_review_files[file_path] = {
+                'subtitle_file': subtitle_file,
+                'content': subtitle_content
+            }
+            
+            # 更新字幕展示区域
+            self.updateSubtitleData(file_path, 'original', subtitle_content)
+            
+            # 高亮显示待审核文件（黄色背景）
+            self._highlightPendingReviewFile(file_path)
+            
+            # 切换到该文件的字幕显示
+            for i in range(self.subtitle_file_combo.count()):
+                if self.subtitle_file_combo.itemText(i) == file_name:
+                    self.subtitle_file_combo.setCurrentIndex(i)
+                    break
+            
+            # 显示审核确认按钮
+            self.confirm_review_btn.setVisible(True)
+            
+            # 设置字幕编辑区域为可编辑并高亮
+            self.original_subtitle_text.setReadOnly(False)
+            self.original_subtitle_text.setStyleSheet("""
+                QTextEdit {
+                    border: 2px solid #FFC107;
+                    border-radius: 4px;
+                    background-color: #FFFDE7;
+                    font-family: 'Consolas', 'Monaco', monospace;
+                    font-size: 10px;
+                    padding: 5px;
+                }
+            """)
+            
+            # 日志提示
+            self.addLog(f"⏸️ 等待审核: {file_name} 的字幕已生成，请检查后点击「确认并继续」")
+            
+        except Exception as e:
+            print(f"处理审核请求失败: {e}")
+            import traceback
+            traceback.print_exc()
+    
+    def _highlightPendingReviewFile(self, file_path):
+        """高亮显示待审核的文件"""
+        file_name = os.path.basename(file_path)
+        for i in range(self.file_list_widget.count()):
+            item = self.file_list_widget.item(i)
+            if item.data(Qt.UserRole) == file_path:
+                item.setBackground(QColor("#FFF9C4"))  # 淡黄色
+                # 保存原始文本以便后续恢复
+                if not item.data(Qt.UserRole + 1):  # 如果没有保存过原始文本
+                    item.setData(Qt.UserRole + 1, item.text())
+                item.setText(f"⏸️ {file_name} [待审核]")
+                break
+    
+    def _clearFileHighlight(self, file_path):
+        """清除文件的高亮状态"""
+        file_name = os.path.basename(file_path)
+        for i in range(self.file_list_widget.count()):
+            item = self.file_list_widget.item(i)
+            if item.data(Qt.UserRole) == file_path:
+                item.setBackground(QColor("transparent"))
+                # 恢复原始文本
+                original_text = item.data(Qt.UserRole + 1)
+                if original_text:
+                    item.setText(original_text)
+                else:
+                    item.setText(file_name)
+                break
+    
+    def _getFilePathFromName(self, file_name):
+        """根据文件名获取完整路径"""
+        # 处理可能包含 [待审核] 标记的文件名
+        clean_name = file_name.replace("⏸️ ", "").replace(" [待审核]", "")
+        
+        for i in range(self.file_list_widget.count()):
+            item = self.file_list_widget.item(i)
+            item_path = item.data(Qt.UserRole)
+            if os.path.basename(item_path) == clean_name:
+                return item_path
+        return None
+    
+    def _confirmCurrentReview(self):
+        """确认当前文件的字幕并继续处理"""
+        try:
+            current_file = self.subtitle_file_combo.currentText()
+            if not current_file or current_file == "请先添加文件...":
+                QMessageBox.warning(self, "提示", "请先选择要确认的文件")
+                return
+            
+            # 查找完整路径
+            file_path = self._getFilePathFromName(current_file)
+            if not file_path:
+                QMessageBox.warning(self, "错误", "找不到对应的文件路径")
+                return
+            
+            # 检查是否是待审核文件
+            if file_path not in self.pending_review_files:
+                QMessageBox.information(self, "提示", "该文件不在待审核列表中")
+                return
+            
+            # 获取当前编辑框中的内容
+            edited_content = self.original_subtitle_text.toPlainText()
+            
+            # 通知处理线程继续
+            if self.process_thread:
+                self.process_thread.continue_file_review(file_path, edited_content)
+            
+            # 移除待审核状态
+            self.pending_review_files.pop(file_path, None)
+            self._clearFileHighlight(file_path)
+            
+            # 只有当没有其他待审核文件时，才恢复字幕编辑区域样式和隐藏按钮
+            if not self.pending_review_files:
+                self.original_subtitle_text.setStyleSheet("""
+                    QTextEdit {
+                        border: 1px solid #ddd;
+                        border-radius: 4px;
+                        background-color: #fafafa;
+                        font-family: 'Consolas', 'Monaco', monospace;
+                        font-size: 10px;
+                        padding: 5px;
+                    }
+                """)
+                self.confirm_review_btn.setVisible(False)
+                self.original_subtitle_text.setReadOnly(True)
+            else:
+                # 还有其他待审核文件，检查当前显示的是否是待审核文件
+                # 切换到下一个待审核文件
+                next_pending = next(iter(self.pending_review_files.keys()), None)
+                if next_pending:
+                    next_file_name = os.path.basename(next_pending)
+                    for i in range(self.subtitle_file_combo.count()):
+                        if self.subtitle_file_combo.itemText(i) == next_file_name:
+                            self.subtitle_file_combo.setCurrentIndex(i)
+                            # 保持高亮样式
+                            self.original_subtitle_text.setStyleSheet("""
+                                QTextEdit {
+                                    border: 2px solid #FFC107;
+                                    border-radius: 4px;
+                                    background-color: #FFFDE7;
+                                    font-family: 'Consolas', 'Monaco', monospace;
+                                    font-size: 10px;
+                                    padding: 5px;
+                                }
+                            """)
+                            break
+            
+            file_name = os.path.basename(file_path)
+            self.addLog(f"✅ 已确认: {file_name} 的字幕，继续处理")
+            
+        except Exception as e:
+            print(f"确认审核失败: {e}")
+            import traceback
+            traceback.print_exc()
+            QMessageBox.critical(self, "错误", f"确认审核失败: {str(e)}")
 
 def show_batch_dialog(parent=None):
     """显示批量处理对话框"""

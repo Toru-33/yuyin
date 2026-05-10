@@ -141,3 +141,16 @@ tmp_*
 
 # Log files
 *.log 
+
+# Documents and presentations
+*.md
+*.ppt
+*.pptx
+
+# Extra folders and caches
+ffmpeg/
+ppt-master/
+ppt_output/
+local_cache/
+.cursor/
+*.png

@@ -44,6 +44,7 @@ from wsgiref.handlers import format_date_time
 from time import mktime
 import concurrent.futures
 from queue import Queue
+from pydub.silence import detect_silence
 
 
 class UnifiedSpeechSynthesis:
@@ -257,12 +258,27 @@ class UnifiedSpeechSynthesis:
         cached_file = self._get_cached_audio(cache_key)
         if cached_file:
             try:
-                import shutil
-                shutil.copy2(cached_file, output_file)
-                print(f"✅ 使用缓存音频文件: {output_file}")
-                return True
+                # 🔧 新增: 验证缓存音频时长是否合理
+                # 如果时长 > 文本字数 * 1.5秒，认为缓存无效（可能是损坏或错误的缓存）
+                cached_audio = AudioSegment.from_wav(cached_file)
+                cached_duration = len(cached_audio) / 1000.0  # 转为秒
+                text_length = len(text.strip())
+                expected_max_duration = text_length * 1.5  # 每个字符最多1.5秒
+                
+                if cached_duration > expected_max_duration and text_length > 2:
+                    print(f"⚠️ 缓存音频时长异常 ({cached_duration:.1f}s > {expected_max_duration:.1f}s)，删除无效缓存并重新合成")
+                    # 删除无效缓存
+                    try:
+                        os.remove(cached_file)
+                    except:
+                        pass
+                else:
+                    import shutil
+                    shutil.copy2(cached_file, output_file)
+                    print(f"✅ 使用缓存音频文件: {output_file}")
+                    return True
             except Exception as e:
-                print(f"⚠️ 缓存文件复制失败: {e}")
+                print(f"⚠️ 缓存文件验证失败: {e}")
         
         print(f"🎤 开始语音合成: {text[:50]}...")
         print(f"🎧 质量: {quality}, 采样率: {quality_settings['sample_rate']}Hz")
@@ -526,82 +542,283 @@ class UnifiedSpeechSynthesis:
     
     def merge_audio_with_original_intervals(self, synthesized_segments, segments, 
                                           original_audio_segments, total_duration, output_file):
-        """智能音频合并 - 音频段已对齐，直接合并即可"""
+        """
+        智能音频合并 (重写版 - 正确处理间隙)
+        
+        核心逻辑：
+        1. 第一段字幕前的时间 (0 到 first_start): 使用原音频
+        2. 每段字幕内 (start 到 end): 使用合成语音，如果合成语音比时间槽长，允许溢出到下一个间隙
+        3. 两段字幕之间的间隙 (prev_end 到 next_start): 优先给溢出的合成语音使用，剩余部分用原音频
+        4. 最后一段字幕后 (last_end 到 total_duration): 使用原音频
+        """
         try:
-            # 创建基于原音频的完整背景音轨
+            # 获取原音频
             if original_audio_segments and isinstance(original_audio_segments, AudioSegment):
-                # original_audio_segments 现在是完整的原音频
                 full_original = original_audio_segments
-                total_duration_ms = int(total_duration * 1000)
-                
-                # 确保原音频长度匹配
-                if len(full_original) > total_duration_ms:
-                    background_audio = full_original[:total_duration_ms]
-                else:
-                    # 如果原音频不够长，循环填充或用静音补齐
-                    background_audio = full_original
-                    while len(background_audio) < total_duration_ms:
-                        remaining = total_duration_ms - len(background_audio)
-                        if len(full_original) <= remaining:
-                            background_audio += full_original
-                        else:
-                            background_audio += full_original[:remaining]
-                
-                # 降低背景音频音量（作为环境音）
-                background_audio = background_audio - 25  # 降低25dB
-                print(f"✅ 使用原视频音频作为背景，长度: {len(background_audio)/1000:.1f}秒")
             else:
-                # 如果没有原音频，创建静音背景
-                background_audio = AudioSegment.silent(duration=int(total_duration * 1000))
-                print("⚠️ 原音频提取失败，使用静音作为背景")
+                full_original = AudioSegment.silent(duration=int(total_duration * 1000))
+                print("⚠️ 原音频不可用，使用静音背景")
             
-            # 在指定位置叠加已对齐的合成语音
-            final_audio = background_audio
+            total_ms = int(total_duration * 1000)
+            final_audio = AudioSegment.empty()
+            cursor_ms = 0  # 当前时间轴位置 (毫秒)
+            
+            print(f"🔄 开始智能音频合并 (总时长: {total_duration:.2f}s, 分段数: {len(segments)})")
             
             for i, ((text, start_time, end_time), synth_segment) in enumerate(zip(segments, synthesized_segments)):
-                if synth_segment is None:
-                    continue
-                    
                 start_ms = int(start_time * 1000)
+                end_ms = int(end_time * 1000)
+                slot_duration_ms = end_ms - start_ms
                 
-                # 音频段已经在合成时对齐，无需再次调整时长
-                print(f"📍 片段 {i+1}: {start_time:.1f}s-{end_time:.1f}s，音频时长={len(synth_segment)/1000:.2f}s")
+                # ====== 1. 处理间隙 (cursor 到当前段的 start) ======
+                if start_ms > cursor_ms:
+                    gap_ms = start_ms - cursor_ms
+                    # 从原音频提取间隙部分
+                    if cursor_ms < len(full_original):
+                        gap_audio = full_original[cursor_ms:min(start_ms, len(full_original))]
+                    if len(gap_audio) > 60:
+                        gap_audio = gap_audio.fade_in(30).fade_out(30)
+                    final_audio += gap_audio
+                    print(f"🔇 添加间隙原音: {cursor_ms/1000:.2f}s - {start_ms/1000:.2f}s ({gap_ms}ms)")
+                    cursor_ms = start_ms
                 
-                # 为合成音频添加渐变效果，改善衔接
-                fade_duration = min(50, len(synth_segment) // 20)  # 最多50ms渐变
-                if fade_duration > 10:
-                    synth_segment = synth_segment.fade_in(fade_duration).fade_out(fade_duration)
-                
-                # 在语音段期间降低背景音量
-                end_ms = start_ms + len(synth_segment)
-                if start_ms < len(final_audio) and end_ms <= len(final_audio):
-                    # 分割音频
-                    before = final_audio[:start_ms]
-                    during = final_audio[start_ms:end_ms] - 8  # 语音期间再降低8dB
-                    after = final_audio[end_ms:]
+                # ====== 2. 处理合成语音段 ======
+                if synth_segment is not None:
+                    synth_duration_ms = len(synth_segment)
                     
-                    # 重新组合
-                    final_audio = before + during + after
-                
-                # 叠加合成语音
-                if start_ms < len(final_audio):
-                    # 确保不超出边界
-                        if start_ms + len(synth_segment) > len(final_audio):
-                            synth_segment = synth_segment[:len(final_audio) - start_ms]
+                    # 计算下一段的起始时间 (用于判断是否有间隙可以溢出)
+                    if i < len(segments) - 1:
+                        next_start_ms = int(segments[i + 1][1] * 1000)
+                    else:
+                        next_start_ms = total_ms
+                    
+                    # 可用空间 = 当前时间槽 + 到下一段的间隙
+                    available_space_ms = next_start_ms - start_ms
+                    
+                    if synth_duration_ms <= slot_duration_ms:
+                        # 情况A: 合成语音 <= 时间槽，优先按原音内部分句/静音节奏扩展到槽长
+                        adjusted = self._fit_with_internal_pauses(
+                            synth_segment,
+                            full_original,
+                            start_ms,
+                            end_ms
+                        )
+                        if len(adjusted) < slot_duration_ms:
+                            adjusted += AudioSegment.silent(duration=slot_duration_ms - len(adjusted))
                         
-                        final_audio = final_audio.overlay(synth_segment, position=start_ms)
+                        # 截取并在前后添加微小淡入淡出以平滑连接
+                        segment_to_add = adjusted[:slot_duration_ms]
+                        if len(segment_to_add) > 60:
+                            segment_to_add = segment_to_add.fade_in(30).fade_out(30)
+                            
+                        final_audio += segment_to_add
+                        cursor_ms = end_ms
+                        print(f"✅ 片段 {i+1}: 按原音节奏放置 ({len(adjusted)}ms -> {slot_duration_ms}ms)")
+                    
+                    elif synth_duration_ms <= available_space_ms:
+                        # 情况B: 合成语音溢出时间槽，但能放进间隙，尝试轻量变速到可用空间
+                        stretched = self._stretch_to_duration(
+                            synth_segment,
+                            available_space_ms,
+                            max_rate=1.5,
+                            min_rate=0.7
+                        )
+                        
+                        if len(stretched) > 60:
+                            stretched = stretched.fade_in(30).fade_out(30)
+                            
+                        final_audio += stretched
+                        cursor_ms = start_ms + len(stretched)
+                        overflow_ms = len(stretched) - slot_duration_ms
+                        print(f"⚡ 片段 {i+1}: 溢出 {overflow_ms}ms 进入间隙 (合成={synth_duration_ms}ms, 调整后={len(stretched)}ms, 槽={slot_duration_ms}ms)")
+                    
+                    else:
+                        # 情况C: 合成语音太长，即使占用全部间隙也放不下，需要变速+截断
+                        stretched = self._stretch_to_duration(
+                            synth_segment,
+                            available_space_ms,
+                            max_rate=2.0,
+                            min_rate=0.6
+                        )
+                        if len(stretched) > available_space_ms:
+                            stretched = stretched[:available_space_ms]
+                            if len(stretched) > 100:
+                                stretched = stretched.fade_out(100)
+                        
+                        if len(stretched) > 60:
+                            stretched = stretched.fade_in(30).fade_out(30)
+                                
+                        final_audio += stretched
+                        cursor_ms = next_start_ms
+                        cut_ms = synth_duration_ms - available_space_ms
+                        print(f"✂️ 片段 {i+1}: 变速+截断 {cut_ms}ms (合成={synth_duration_ms}ms, 可用={available_space_ms}ms)")
                 
-                print(f"✅ 片段 {i+1}: 已叠加到 {start_time:.1f}s 位置")
+                else:
+                    # 合成失败，使用原音频作为降级
+                    print(f"⚠️ 片段 {i+1} 合成缺失，使用原音兜底")
+                    if cursor_ms < len(full_original):
+                        backup = full_original[cursor_ms:min(end_ms, len(full_original))]
+                        if len(backup) < slot_duration_ms:
+                            backup += AudioSegment.silent(duration=slot_duration_ms - len(backup))
+                        final_audio += backup
+                    else:
+                        final_audio += AudioSegment.silent(duration=slot_duration_ms)
+                    cursor_ms = end_ms
             
-            # 导出最终音频
+            # ====== 3. 处理最后一段之后的尾部 ======
+            if cursor_ms < total_ms:
+                tail_ms = total_ms - cursor_ms
+                if cursor_ms < len(full_original):
+                    tail_audio = full_original[cursor_ms:min(total_ms, len(full_original))]
+                    if len(tail_audio) < tail_ms:
+                        tail_audio += AudioSegment.silent(duration=tail_ms - len(tail_audio))
+                else:
+                    tail_audio = AudioSegment.silent(duration=tail_ms)
+                final_audio += tail_audio
+                print(f"🔇 添加尾部原音: {cursor_ms/1000:.2f}s - {total_ms/1000:.2f}s")
+            
+            # 导出
             final_audio.export(output_file, format="wav")
-            print(f"✅ 智能音频合并完成: {output_file}, 总长度: {len(final_audio)/1000:.1f}秒")
+            print(f"✅ 智能合并完成: {output_file}, 总长度: {len(final_audio)/1000:.1f}秒")
             return final_audio
             
         except Exception as e:
-            print(f"❌ 智能音频合并失败: {e}")
-            # 备用方案：使用静音间隔
-            return self._merge_with_silence(synthesized_segments, segments, total_duration, output_file)
+            print(f"❌ 音频合并失败: {e}")
+            import traceback
+            traceback.print_exc()
+            # 降级：导出原音频
+            if 'full_original' in locals():
+                full_original.export(output_file, format="wav")
+            else:
+                AudioSegment.silent(duration=int(total_duration*1000)).export(output_file, format="wav")
+            return None
+    
+    def _stretch_to_duration(self, segment: AudioSegment, target_ms: int, max_rate: float = 1.8, min_rate: float = 0.6):
+        """使用WSOLA(若可用)或回退方案将音频拉伸/压缩到指定时长，限制倍率，保持不变调。"""
+        if target_ms <= 0 or segment is None:
+            return AudioSegment.silent(duration=max(target_ms, 0))
+        
+        current_ms = len(segment)
+        if abs(current_ms - target_ms) <= 30:
+            return segment[:target_ms]
+        
+        # 计算倍率并钳制
+        rate = current_ms / target_ms
+        rate = max(min_rate, min(max_rate, rate))
+        
+        temp_in = None
+        temp_out = None
+        try:
+            import tempfile
+            temp_in = tempfile.NamedTemporaryFile(delete=False, suffix=".wav").name
+            temp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".wav").name
+            segment.export(temp_in, format="wav")
+            
+            if audiotsm:
+                # 正确导入 audiotsm.io.wav 子模块
+                try:
+                    import audiotsm.io.wav as audiotsm_wav
+                    reader = audiotsm_wav.WavReader(temp_in)
+                    writer = audiotsm_wav.WavWriter(temp_out, segment.channels, segment.frame_rate)
+                    wsola = audiotsm.wsola(segment.channels, speed=rate)
+                    wsola.run(reader, writer)
+                    adjusted = AudioSegment.from_wav(temp_out)
+                except ImportError as ie:
+                    print(f"⚠️ audiotsm.io.wav 导入失败: {ie}，使用回退方案")
+                    # 回退：调整采样率再设回，近似不变调
+                    new_frame_rate = int(segment.frame_rate / rate)
+                    adjusted = segment._spawn(segment.raw_data, overrides={"frame_rate": new_frame_rate})
+                    adjusted = adjusted.set_frame_rate(segment.frame_rate)
+            else:
+                # 回退：调整采样率再设回，近似不变调
+                new_frame_rate = int(segment.frame_rate / rate)
+                adjusted = segment._spawn(segment.raw_data, overrides={"frame_rate": new_frame_rate})
+                adjusted = adjusted.set_frame_rate(segment.frame_rate)
+            
+            if len(adjusted) > target_ms:
+                adjusted = adjusted[:target_ms]
+            elif len(adjusted) < target_ms:
+                adjusted += AudioSegment.silent(duration=target_ms - len(adjusted))
+            
+            # 添加淡入淡出避免音频撕裂
+            if len(adjusted) > 100:
+                adjusted = adjusted.fade_in(30).fade_out(30)
+            
+            return adjusted
+        except Exception as e:
+            print(f"⚠️ 变速失败，使用静音补齐: {e}")
+            if current_ms > target_ms:
+                return segment[:target_ms]
+            return segment + AudioSegment.silent(duration=target_ms - current_ms)
+        finally:
+            import os
+            for f in [temp_in, temp_out]:
+                try:
+                    if f and os.path.exists(f):
+                        os.remove(f)
+                except Exception:
+                    pass
+    
+    def _fit_with_internal_pauses(self, synth_segment: AudioSegment, full_original: AudioSegment, start_ms: int, end_ms: int):
+        """
+        根据原音片段里的停顿位置，把合成语音对齐到同样的停顿节奏：
+        1) 检测原音在当前槽内的静音区间
+        2) 将合成语音压缩/拉伸到“非静音时长”
+        3) 按静音位置重新插入静音，保持整体时长与槽一致
+        """
+        slot_ms = end_ms - start_ms
+        if slot_ms <= 0 or synth_segment is None:
+            return AudioSegment.silent(duration=max(slot_ms, 0))
+        
+        # 原音片段
+        if full_original and start_ms < len(full_original):
+            orig_chunk = full_original[start_ms:min(end_ms, len(full_original))]
+        else:
+            orig_chunk = None
+        
+        if not orig_chunk or len(orig_chunk) == 0:
+            return self._stretch_to_duration(synth_segment, slot_ms, max_rate=1.6, min_rate=0.7)
+        
+        # 检测静音区间
+        silence_list = detect_silence(orig_chunk, min_silence_len=180, silence_thresh=orig_chunk.dBFS - 14)
+        if not silence_list:
+            return self._stretch_to_duration(synth_segment, slot_ms, max_rate=1.6, min_rate=0.7)
+        
+        total_silence = sum(e - s for s, e in silence_list)
+        speech_target_ms = max(slot_ms - total_silence, 0)
+        
+        speech_part = self._stretch_to_duration(synth_segment, speech_target_ms, max_rate=1.6, min_rate=0.7)
+        
+        # 按原音静音位置重建时间轴
+        rebuilt = AudioSegment.empty()
+        cursor = 0
+        speech_cursor = 0
+        
+        for s, e in silence_list:
+            s_abs = max(0, min(slot_ms, s))
+            e_abs = max(0, min(slot_ms, e))
+            # 先填充静音前的语音
+            need_speech = s_abs - cursor
+            if need_speech > 0:
+                speech_chunk = speech_part[speech_cursor:speech_cursor + need_speech]
+                if len(speech_chunk) < need_speech:
+                    speech_chunk += AudioSegment.silent(duration=need_speech - len(speech_chunk))
+                rebuilt += speech_chunk
+                speech_cursor += need_speech
+            # 插入静音
+            rebuilt += AudioSegment.silent(duration=max(0, e_abs - s_abs))
+            cursor = e_abs
+        
+        # 剩余语音填充到槽尾
+        remaining = slot_ms - cursor
+        if remaining > 0:
+            tail = speech_part[speech_cursor:speech_cursor + remaining]
+            if len(tail) < remaining:
+                tail += AudioSegment.silent(duration=remaining - len(tail))
+            rebuilt += tail
+        
+        # 兜底裁剪
+        return rebuilt[:slot_ms]
     
     def _merge_with_silence(self, synthesized_segments, segments, total_duration, output_file):
         """备用方案：使用静音间隔合并音频"""
@@ -647,6 +864,29 @@ class UnifiedSpeechSynthesis:
             
             print(f"🎵 音频调速: 当前时长={current_duration:.2f}s, 目标时长={target_duration:.2f}s, 速度倍率={speed_rate:.2f}")
             
+            # 安全限制：防止极高倍率导致杂音和合成失败
+            MAX_SPEED_RATE = 2.0  # 最大加速倍率
+            
+            if speed_rate > MAX_SPEED_RATE:
+                print(f"⚠️ 警告: 速度倍率 {speed_rate:.2f} 过高，将限制为 {MAX_SPEED_RATE} 并截断多余音频")
+                # 限制倍率为最大值
+                speed_rate = MAX_SPEED_RATE
+                # 计算在最大倍率下，目标时长对应的原始音频长度
+                # original_duration_needed = target_duration * speed_rate
+                # 截断原始音频只保留前面的部分（这比严重失真的杂音要好）
+                # 这里我们先不截断原始音频，而是让调速后的音频保持 target_duration
+                # 但因为倍率限制了，实际上调速后的时长会比 target_duration 长
+                # 也就是：new_duration = current_duration / MAX_SPEED_RATE
+                # 这会导致音频“溢出”时间段。
+                # 为了保证音画同步（至少不重叠），我们需要强制截断调速后的音频
+                
+                # 策略调整：
+                # 1. 先用最大倍率调速
+                # 2. 调速后，截取前 target_duration 长度
+                # 这样既保证了音质（没变成杂音），又保证了对齐（虽然内容被截断了）
+                # 这是一个权衡，但比全是杂音要好得多
+                speed_rate = MAX_SPEED_RATE
+            
             if abs(speed_rate - 1.0) < 0.1:  # 如果速度差异小于10%，不调整
                 print("⏭️ 速度差异小于10%，直接复制文件")
                 audio.export(output_file, format="wav")
@@ -690,6 +930,25 @@ class UnifiedSpeechSynthesis:
                         wsola.run(reader, writer)
                         reader.close()
                         writer.close()
+                        
+                        # 如果启用了最大速度限制，且原始倍率超过限制，这里需要强制截断文件到目标时长
+                        if os.path.exists(output_file) and speed_rate >= 2.0: # 此时 speed_rate 已经是被限制过的值
+                            try:
+                                # 检查实际时长
+                                result_audio = AudioSegment.from_wav(output_file)
+                                result_len = len(result_audio) / 1000.0
+                                
+                                # 如果实际时长明显超过目标时长（容差0.2秒），则截断
+                                if result_len > target_duration + 0.2:
+                                    print(f"✂️ 强制截断音频: {result_len:.2f}s -> {target_duration:.2f}s")
+                                    result_audio = result_audio[:int(target_duration * 1000)]
+                                    # 添加淡出效果避免爆音
+                                    if len(result_audio) > 100:
+                                        result_audio = result_audio.fade_out(100)
+                                    result_audio.export(output_file, format="wav")
+                            except Exception as cut_error:
+                                print(f"⚠️ 截断音频失败: {cut_error}")
+                                
                         print(f"✅ 使用audiotsm调速成功")
                     else:
                         # 降级：使用ffmpeg atempo（支持0.5~2.0，超出范围分段叠加）
@@ -713,6 +972,23 @@ class UnifiedSpeechSynthesis:
                         result = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8', errors='replace')
                         if result.returncode != 0:
                             raise Exception(f"ffmpeg atempo 变速失败: {result.stderr}")
+                            
+                        # 如果启用了最大速度限制，且原始倍率超过限制，这里需要强制截断文件到目标时长
+                        if os.path.exists(output_file) and speed_rate >= 2.0:
+                             try:
+                                # 检查实际时长
+                                result_audio = AudioSegment.from_wav(output_file)
+                                result_len = len(result_audio) / 1000.0
+                                
+                                if result_len > target_duration + 0.2:
+                                    print(f"✂️ 强制截断音频(ffmpeg模式): {result_len:.2f}s -> {target_duration:.2f}s")
+                                    result_audio = result_audio[:int(target_duration * 1000)]
+                                    if len(result_audio) > 100:
+                                        result_audio = result_audio.fade_out(100)
+                                    result_audio.export(output_file, format="wav")
+                             except Exception as cut_error:
+                                print(f"⚠️ 截断音频失败: {cut_error}")
+                                
                         print("✅ 使用ffmpeg atempo 调速成功（降级模式）")
                     
                 except Exception as audiotsm_exec_error:
@@ -781,6 +1057,102 @@ class UnifiedSpeechSynthesis:
         except Exception as e:
             print(f"翻译错误: {e}")
             return text
+
+    # ============ 翻译/分片增强：整句翻译，再按原时间戳切回 ============
+    def _is_chinese_text(self, text: str) -> bool:
+        return any('\u4e00' <= c <= '\u9fff' for c in text)
+
+    def _should_end_sentence(self, text: str) -> bool:
+        if not text:
+            return False
+        text = text.strip()
+        return text.endswith(('。', '！', '？', '.', '!', '?', ';', '；', '…'))
+
+    def _group_segments_for_translation(self, segments, gap_threshold=1.2, max_chars=160):
+        """
+        将相邻字幕按语义/停顿合并成翻译组，减少逐句翻译导致的重复和割裂。
+        gap_threshold: 间隔秒数，大于则强制断组
+        max_chars: 单组最大字符，防止过长请求
+        """
+        groups = []
+        current = []
+        current_len = 0
+
+        for idx, (text, start, end) in enumerate(segments):
+            duration = max(end - start, 0.01)
+            if not current:
+                current.append((idx, text, start, end, duration))
+                current_len += len(text)
+                continue
+
+            _, prev_text, _, prev_end, _ = current[-1]
+            gap = start - prev_end
+
+            if gap > gap_threshold or self._should_end_sentence(prev_text) or current_len + len(text) > max_chars:
+                groups.append(current)
+                current = [(idx, text, start, end, duration)]
+                current_len = len(text)
+            else:
+                current.append((idx, text, start, end, duration))
+                current_len += len(text)
+
+        if current:
+            groups.append(current)
+        return groups
+
+    def _split_translated_text_by_duration(self, translated_text: str, durations):
+        """
+        按原时长占比将翻译结果切回子片段，尽量避免截断太生硬。
+        durations: 秒数列表
+        """
+        if not durations:
+            return []
+        total = sum(durations)
+        if total <= 0:
+            total = len(durations)
+
+        is_cn = self._is_chinese_text(translated_text)
+        parts = []
+
+        if not translated_text:
+            return [""] * len(durations)
+
+        if not is_cn:
+            tokens = translated_text.split()
+            total_len = sum(len(t) for t in tokens) + max(0, len(tokens) - 1)
+            cursor = 0
+            for i, dur in enumerate(durations):
+                if i == len(durations) - 1:
+                    part_tokens = tokens[cursor:]
+                else:
+                    target_len = int(round(total_len * dur / total))
+                    acc = 0
+                    end = cursor
+                    while end < len(tokens) and acc + len(tokens[end]) + (0 if end == cursor else 1) <= target_len:
+                        acc += len(tokens[end]) + (0 if end == cursor else 1)
+                        end += 1
+                    if end == cursor and cursor < len(tokens):
+                        end += 1  # 至少取一个单词
+                    part_tokens = tokens[cursor:end]
+                parts.append(' '.join(part_tokens).strip())
+                cursor += len(part_tokens)
+            if cursor < len(tokens):
+                parts[-1] = (' '.join(tokens[cursor:]).strip() + ' ' + parts[-1]).strip()
+        else:
+            total_len = len(translated_text)
+            cursor = 0
+            for i, dur in enumerate(durations):
+                if i == len(durations) - 1:
+                    part = translated_text[cursor:]
+                else:
+                    take = int(round(total_len * dur / total))
+                    take = max(1, take) if cursor < total_len else 0
+                    part = translated_text[cursor:cursor+take]
+                parts.append(part.strip())
+                cursor += len(part)
+            if cursor < total_len:
+                parts[-1] = translated_text[cursor:] + parts[-1]
+        return parts
     
     def parse_subtitle_file(self, subtitle_file):
         """解析字幕文件"""
@@ -953,31 +1325,47 @@ class UnifiedSpeechSynthesis:
                 video_file, segments, original_audio_path, existing_audio_path
             )
             
-            # 预处理所有文本（翻译）
+            # 预处理所有文本（整句合并翻译后按时长切回）
             if progress_callback:
                 progress_callback(25, "预处理字幕文本...")
             
             processed_segments = []
-            for i, (text, start_time, end_time) in enumerate(segments):
-                # 根据转换类型处理文本
+            # 使用更宽松的间隔阈值（2.5s），让同一句话的碎片更容易合并
+            grouped = self._group_segments_for_translation(segments, gap_threshold=2.5, max_chars=200)
+            default_voice = voice_type
+
+            print(f"📊 字幕分组信息: 共 {len(segments)} 段 -> {len(grouped)} 组")
+            for g_idx, group in enumerate(grouped):
+                group_text = ' '.join(item[1] for item in group)
+                durations = [item[4] for item in group]  # 正确取 duration
+                
+                print(f"   组{g_idx+1}: {len(group)}段, 原文=\"{group_text[:80]}{'...' if len(group_text)>80 else ''}\", 时长={[f'{d:.2f}s' for d in durations]}")
+
                 if conversion_type == "中文转英文":
-                    processed_text = self.translate_text(text, 'zh', 'en')
-                    default_voice = voice_type or "x4_EnUs_Laura_education"
+                    translated = self.translate_text(group_text, 'zh', 'en')
+                    default_voice = default_voice or "x4_EnUs_Laura_education"
                 elif conversion_type == "英文转中文":
-                    processed_text = self.translate_text(text, 'en', 'zh')
-                    default_voice = voice_type or "xiaoyan"
+                    translated = self.translate_text(group_text, 'en', 'zh')
+                    default_voice = default_voice or "xiaoyan"
                 elif conversion_type == "中文转中文":
-                    processed_text = text
-                    default_voice = voice_type or "xiaoyan"
+                    translated = group_text
+                    default_voice = default_voice or "xiaoyan"
                 else:  # 英文转英文
-                    processed_text = text
-                    default_voice = voice_type or "x4_EnUs_Laura_education"
+                    translated = group_text
+                    default_voice = default_voice or "x4_EnUs_Laura_education"
                 
-                processed_segments.append((processed_text, start_time, end_time))
+                print(f"      翻译=\"{translated[:100]}{'...' if len(translated)>100 else ''}\"")
+
+                split_texts = self._split_translated_text_by_duration(translated, durations)
+                print(f"      切分={split_texts}")
                 
-                if progress_callback and i % 5 == 0:  # 每5个更新一次进度
-                    progress = 25 + int((i / len(segments)) * 15)
-                    progress_callback(progress, f"预处理文本 {i+1}/{len(segments)}")
+                for (idx, _, start_time, end_time, _), piece in zip(group, split_texts):
+                    processed_segments.append((piece, start_time, end_time))
+                    print(f"      -> 段{idx+1}: [{start_time:.2f}s-{end_time:.2f}s] \"{piece}\"")
+
+                if progress_callback and g_idx % 3 == 0:
+                    progress = 25 + int((g_idx / max(1, len(grouped))) * 15)
+                    progress_callback(progress, f"预处理文本组 {g_idx+1}/{len(grouped)}")
             
             # 🚀 使用批量合成大幅提高速度
             if progress_callback:
@@ -1142,151 +1530,117 @@ class UnifiedSpeechSynthesis:
             raise e
     
     def synthesize_batch_segments(self, text_segments, voice_type="xiaoyan", speed=50, volume=50, progress_callback=None, quality="高质量"):
-        """批量合成音频片段，在合成时就进行时长对齐 - 支持并行处理"""
-        print(f"🚀 开始批量合成 {len(text_segments)} 个音频片段（含时长对齐）...")
+        """
+        批量合成音频片段 (重写版)
         
-        # 根据片段数量自动决定并行数量
-        num_segments = len(text_segments)
-        if num_segments <= 1:
-            max_workers = 1
-        elif num_segments <= 5:
-            max_workers = 2
-        elif num_segments <= 10:
-            max_workers = 3
-        else:
-            max_workers = min(4, num_segments // 3)  # 最多4个线程，避免API限制
+        核心改动：
+        - 不再强制将合成语音对齐到 (end_time - start_time)
+        - 合成语音保持自然时长，在后续的 merge 阶段再处理时间轴
+        - 只在语速极端时进行轻微加速 (最多 2 倍)，避免严重失真
+        """
+        print(f"🚀 开始批量合成 {len(text_segments)} 个音频片段...")
         
-        print(f"🔧 使用 {max_workers} 个线程并行处理语音合成")
+        # 为定位时长问题，强制关闭并行，逐段打印
+        max_workers = 4
+        print(f"🔧 调试模式：使用 {max_workers} 个线程顺序合成")
         
         # 创建结果队列，保持顺序
         results = [None] * len(text_segments)
         
         # 定义单个片段处理函数
         def process_segment(i, text, start_time, end_time):
-            """处理单个音频片段"""
+            """处理单个音频片段 - 只合成，不强制对齐"""
             if not text.strip():
                 return i, None, "空文本"
-                
-            try:
-                # 计算目标时长
-                target_duration = end_time - start_time
-                
-                temp_output = f"temp_segment_{i}_{int(time.time() * 1000)}_{threading.current_thread().ident}.wav"
-                temp_aligned = f"temp_aligned_{i}_{int(time.time() * 1000)}_{threading.current_thread().ident}.wav"
-                
-                # 第一步：调用原有的合成方法
-                success = self.synthesize_text(text, temp_output, voice_type, speed, volume, quality)
-                
-                if success and os.path.exists(temp_output):
-                    # 第二步：立即进行时长对齐
-                    align_success = self.adjust_audio_speed(temp_output, target_duration, temp_aligned)
+            
+            max_retries = 3
+            last_error = None
+            
+            for attempt in range(max_retries):
+                try:
+                    # 计算该片段的原始时间槽 (字幕显示时长)
+                    slot_duration = end_time - start_time
                     
-                    if align_success and os.path.exists(temp_aligned):
-                        # 读取对齐后的音频数据到内存
-                        audio_segment = AudioSegment.from_wav(temp_aligned)
-                        print(f"✅ 片段 {i+1}: 合成+对齐成功，目标时长={target_duration:.2f}s，实际时长={len(audio_segment)/1000:.2f}s")
+                    temp_output = f"temp_segment_{i}_{int(time.time() * 1000)}_{threading.current_thread().ident}_{attempt}.wav"
+                    print(f"🎤 合成片段 {i+1}/{len(text_segments)} | 槽时长={slot_duration:.2f}s | 文本长度={len(text)} | 文本=\"{text[:120]}{'...' if len(text)>120 else ''}\"")
+                    
+                    # 调用 TTS 合成
+                    success = self.synthesize_text(text, temp_output, voice_type, speed, volume, quality)
+                    
+                    if success and os.path.exists(temp_output):
+                        audio_segment = AudioSegment.from_wav(temp_output)
+                        synth_duration = len(audio_segment) / 1000.0
+                        print(f"   -> 合成完成 时长={synth_duration:.2f}s (槽={slot_duration:.2f}s)")
+                        # 计算溢出比例
+                        overflow_ratio = synth_duration / slot_duration if slot_duration > 0 else 1.0
+                        
+                        # 策略：只有当溢出严重时 (>1.5倍) 才进行轻微加速
+                        # 但最多加速到 2 倍，剩下的溢出由 merge 阶段处理
+                        MAX_SPEEDUP = 2
+                        
+                        if overflow_ratio > MAX_SPEEDUP:
+                            # 需要加速，但最多 2 倍
+                            print(f"⚠️ 片段 {i+1}: 合成时长 {synth_duration:.2f}s 远超时间槽 {slot_duration:.2f}s (倍率={overflow_ratio:.2f}), 将加速 {MAX_SPEEDUP} 倍")
+                            
+                            temp_aligned = f"temp_aligned_{i}_{int(time.time() * 1000)}_{attempt}.wav"
+                            # 加速后的目标时长 = 原时长 / 2
+                            adjusted_duration = synth_duration / MAX_SPEEDUP
+                            
+                            align_success = self.adjust_audio_speed(temp_output, adjusted_duration, temp_aligned)
+                            
+                            if align_success and os.path.exists(temp_aligned):
+                                audio_segment = AudioSegment.from_wav(temp_aligned)
+                                try: os.remove(temp_aligned)
+                                except: pass
+                        
+                        elif overflow_ratio > 1.1:
+                            # 轻微溢出 (10%-50%)，进行适度加速
+                            target_duration = slot_duration  # 尝试对齐到时间槽
+                            temp_aligned = f"temp_aligned_{i}_{int(time.time() * 1000)}_{attempt}.wav"
+                            
+                            if self.adjust_audio_speed(temp_output, target_duration, temp_aligned):
+                                if os.path.exists(temp_aligned):
+                                    audio_segment = AudioSegment.from_wav(temp_aligned)
+                                    print(f"✅ 片段 {i+1}: 合成对齐成功，{synth_duration:.2f}s -> {len(audio_segment)/1000:.2f}s (目标={slot_duration:.2f}s)")
+                                    try: os.remove(temp_aligned)
+                                    except: pass
+                        else:
+                            # 没有溢出或溢出很小，保持原样
+                            print(f"✅ 片段 {i+1}: 合成成功，时长={synth_duration:.2f}s (时间槽={slot_duration:.2f}s)")
                         
                         # 清理临时文件
-                        try:
-                            os.remove(temp_output)
-                            os.remove(temp_aligned)
-                        except:
-                            pass
+                        try: os.remove(temp_output)
+                        except: pass
                         
                         return i, audio_segment, "成功"
                     else:
-                        print(f"⚠️ 片段 {i+1}: 时长对齐失败，使用原始合成音频")
-                        audio_segment = AudioSegment.from_wav(temp_output)
-                        try:
-                            os.remove(temp_output)
-                        except:
-                            pass
-                        return i, audio_segment, "对齐失败"
-                else:
-                    return i, None, "合成失败"
+                        last_error = "合成失败：API返回错误或文件未生成"
+                        if attempt < max_retries - 1:
+                            print(f"⚠️ 片段 {i+1} 合成失败 (第{attempt+1}次重试)")
+                            time.sleep(1 + attempt)
+                            continue
                     
-            except Exception as e:
-                print(f"❌ 片段 {i} 合成失败: {e}")
-                return i, None, str(e)
-        
-        # 使用线程池并行处理
-        if max_workers == 1:
-            # 单线程处理（串行）
-            for i, (text, start_time, end_time) in enumerate(text_segments):
-                index, audio_segment, status = process_segment(i, text, start_time, end_time)
-                results[index] = audio_segment
-                
-                # 更新进度
-                if progress_callback:
-                    progress = int(((i + 1) / len(text_segments)) * 30)  # 合成占30%进度
-                    progress_callback(progress, f"已完成音频合成+对齐 {i + 1}/{len(text_segments)}")
-        else:
-            # 多线程并行处理
-            completed_count = 0
-            failed_indices = []
+                except Exception as e:
+                    last_error = str(e)
+                    print(f"❌ 片段 {i+1} 异常 (第{attempt+1}次): {e}")
+                    if attempt < max_retries - 1:
+                        time.sleep(1 + attempt)
+                        continue
             
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # 提交所有任务
-                future_to_index = {
-                    executor.submit(process_segment, i, text, start_time, end_time): i
-                    for i, (text, start_time, end_time) in enumerate(text_segments)
-                }
-                
-                # 收集结果
-                for future in concurrent.futures.as_completed(future_to_index):
-                    try:
-                        index, audio_segment, status = future.result()
-                        results[index] = audio_segment
-                        
-                        if audio_segment is None:
-                            failed_indices.append(index)
-                        
-                        completed_count += 1
-                        
-                        # 更新进度
-                        if progress_callback:
-                            progress = int((completed_count / len(text_segments)) * 30)  # 合成占30%进度
-                            progress_callback(progress, f"已完成音频合成+对齐 {completed_count}/{len(text_segments)}")
-                            
-                    except Exception as e:
-                        index = future_to_index[future]
-                        print(f"❌ 片段 {index} 处理异常: {e}")
-                        failed_indices.append(index)
-                        completed_count += 1
-            
-            # 重试失败的片段（串行）
-            if failed_indices:
-                print(f"⚠️ 重试 {len(failed_indices)} 个失败的片段...")
-                for index in failed_indices:
-                    if index < len(text_segments):
-                        text, start_time, end_time = text_segments[index]
-                        target_duration = end_time - start_time
-                        
-                        print(f"🔄 重试片段 {index}: {text[:50]}... (使用发音人: {voice_type})")
-                        
-                        # 增加重试次数和等待时间
-                        success = False
-                        for attempt in range(3):  # 最多3次重试
-                            retry_index, retry_audio, retry_status = process_segment(index, text, start_time, end_time)
-                            if retry_audio is not None:
-                                results[index] = retry_audio
-                                print(f"✅ 片段 {index} 重试成功 (第{attempt+1}次)")
-                                success = True
-                                break
-                            else:
-                                print(f"⚠️ 片段 {index} 第{attempt+1}次重试失败")
-                                if attempt < 2:  # 不是最后一次，等待重试
-                                    time.sleep(1)
-                        
-                        if not success:
-                            print(f"❌ 片段 {index} 所有重试都失败，使用静音")
-                            results[index] = AudioSegment.silent(duration=int(target_duration * 1000))
+            return i, None, str(last_error)
         
-        # 计算成功率
-        successful_count = sum(1 for result in results if result is not None)
-        success_rate = (successful_count / len(text_segments)) * 100 if text_segments else 0
+        # 使用顺序处理，便于观察每段时长
+        for i, (text, start_time, end_time) in enumerate(text_segments):
+            index, audio_segment, status = process_segment(i, text, start_time, end_time)
+            results[index] = audio_segment
+            if progress_callback:
+                progress = int(((i + 1) / len(text_segments)) * 30)
+                progress_callback(progress, f"已完成音频合成 {i + 1}/{len(text_segments)}")
         
-        print(f"✅ 批量合成+对齐完成，成功率: {success_rate:.1f}%，并行度: {max_workers}")
+        # 统计
+        success_count = sum(1 for r in results if r is not None)
+        print(f"✅ 批量合成完成，成功率: {100*success_count/len(text_segments):.1f}%")
+        
         return results
     
     def _init_cache_dir(self):
